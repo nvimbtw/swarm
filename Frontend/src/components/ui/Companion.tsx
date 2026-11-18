@@ -3,8 +3,8 @@ import type { CompanionPose } from '../../data/fixtures'
 import { cn } from '../../lib/cn'
 import { COMPANION_ART } from './companion-frames'
 
-// Below this the 32-pixel frames blur together, so small slots get the 16-pixel set.
-const LARGE_FROM = 64
+// Frame sets by pixels per side, smallest first (see scripts/companion-ascii.py).
+const SETS = [32, 64, 128] as const
 // The ascii-magic kit's colour keys: each frame character indexes the pose's palette.
 const KEYS = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
 const FPS: Record<CompanionPose, number> = {
@@ -22,18 +22,30 @@ interface CompanionProps {
   className?: string
 }
 
-/** Paints one frame, one canvas pixel per character, in the artwork's own colours. */
-function paint(canvas: HTMLCanvasElement, frame: string, palette: string[]) {
+let scratch: HTMLCanvasElement | undefined
+
+/**
+ * Paints one frame in the artwork's own colours: one pixel per character on a
+ * scratch canvas, then scaled onto the slot at its real screen resolution.
+ */
+function paint(canvas: HTMLCanvasElement, frame: string, palette: string[], pixels: number) {
   const ctx = canvas.getContext('2d')
-  if (!ctx) return
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  scratch ??= document.createElement('canvas')
+  const art = scratch.getContext('2d')
+  if (!ctx || !art) return
+  scratch.width = scratch.height = pixels
   frame.split('\n').forEach((line, y) => {
     for (let x = 0; x < line.length; x++) {
       if (line[x] === ' ') continue
-      ctx.fillStyle = palette[KEYS.indexOf(line[x])]
-      ctx.fillRect(x, y, 1, 1)
+      art.fillStyle = palette[KEYS.indexOf(line[x])]
+      art.fillRect(x, y, 1, 1)
     }
   })
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  // Smooth when shrinking so detail survives; crisp blocks if a slot is ever larger than the art.
+  ctx.imageSmoothingEnabled = pixels > canvas.width
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(scratch, 0, 0, canvas.width, canvas.height)
 }
 
 /**
@@ -42,7 +54,10 @@ function paint(canvas: HTMLCanvasElement, frame: string, palette: string[]) {
  * is what a screen reader announces.
  */
 export function Companion({ pose, size = 24, className }: CompanionProps) {
-  const { palette, frames } = COMPANION_ART[size >= LARGE_FROM ? 'large' : 'small'][pose]
+  // shortcut: the pixel ratio is read on render, so a zoom or monitor change shows after the next re-render.
+  const device = Math.round(size * (window.devicePixelRatio || 1))
+  const pixels = SETS.find((set) => set >= device) ?? SETS[SETS.length - 1]
+  const { palette, frames } = COMPANION_ART[pixels][pose]
   const ref = useRef<HTMLCanvasElement>(null)
   const [tick, setTick] = useState(0)
   const index = tick % frames.length
@@ -56,19 +71,18 @@ export function Companion({ pose, size = 24, className }: CompanionProps) {
   }, [pose])
 
   useEffect(() => {
-    if (ref.current) paint(ref.current, frames[index], palette)
-  }, [frames, index, palette])
+    if (ref.current) paint(ref.current, frames[index], palette, pixels)
+  }, [frames, index, palette, pixels, device])
 
-  const pixels = frames[0].split('\n').length
   return (
     <canvas
       ref={ref}
       aria-hidden="true"
       data-frame={index}
-      width={pixels}
-      height={pixels}
+      width={device}
+      height={device}
       className={cn('shrink-0 select-none', className)}
-      style={{ width: size, height: size, imageRendering: 'pixelated' }}
+      style={{ width: size, height: size }}
     />
   )
 }
