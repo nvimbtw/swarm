@@ -9,7 +9,7 @@ describe('Companion', () => {
   it('keeps every frame of a set the same size so it never jitters', () => {
     for (const pixels of [32, 64, 128] as const) {
       for (const { palette, frames } of Object.values(COMPANION_ART[pixels])) {
-        expect(frames.length).toBeGreaterThan(1)
+        expect(frames).toHaveLength(8)
         for (const frame of frames) {
           const lines = frame.split('\n')
           expect(lines).toHaveLength(pixels)
@@ -31,7 +31,7 @@ describe('Companion', () => {
     // Drawn at the slot's real screen resolution (jsdom's pixel ratio is 1).
     expect(canvas.width).toBe(88)
     expect(canvas).toHaveAttribute('data-frame', '0')
-    act(() => vi.advanceTimersByTime(1000 / 6))
+    act(() => vi.advanceTimersByTime(1000 / 8))
     expect(canvas).toHaveAttribute('data-frame', '1')
   })
 })

@@ -7,13 +7,14 @@ import { COMPANION_ART } from './companion-frames'
 const SETS = [32, 64, 128] as const
 // The ascii-magic kit's colour keys: each frame character indexes the pose's palette.
 const KEYS = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+// Each pose is an 8-frame loop: about a second when busy, four seconds asleep.
 const FPS: Record<CompanionPose, number> = {
-  generating: 6,
-  'request-sent': 4,
-  'request-received': 4,
-  away: 2,
-  completed: 3,
-  offline: 1,
+  generating: 8,
+  'request-sent': 6,
+  'request-received': 6,
+  away: 4,
+  completed: 6,
+  offline: 2,
 }
 
 interface CompanionProps {
