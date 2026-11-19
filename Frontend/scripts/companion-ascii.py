@@ -165,6 +165,7 @@ def stamp(im: Image.Image, rows: list[str], bx: int, by: int, colours: dict[str,
 
 
 ZED = ['zzz', '  z', ' z ', 'z  ', 'zzz']
+LETTER = ['wwwww', 'wdwdw', 'wwdww', 'wwwww']  # a message: white envelope with its flap drawn in
 # Steam puffs, growing then breaking up.
 PUFF = [[' ss ', 'swws', ' ss '], [' sss ', 'swwws', 'swwws', ' sss '], ['ss  s', 'swws ', ' s ss'], ['s   s', '  s  ']]
 # Pipe metal and steam; 'd' (outline) is filled in from the pose's own dark colour.
@@ -226,19 +227,23 @@ def animate(pose: str, art: Image.Image) -> list[Image.Image]:
             if f in (6, 7):
                 blink(im, parts)
         elif pose == 'request-sent':
-            # The claw hands steam into a pipe on its right: pull back, push, and a pulse
-            # runs along the pipe, up, and puffs out of the top.
-            held = claw(120, 95)
-            if f in (6, 7):
-                shift(im, held, -B, 0)
-            pipe(im, ink, 29, 6, 22, 'mld')
-            stamp(im, ['ddd', 'lll', 'mmm', 'ddd'], 27, 20, ink)  # elbow from the claw into the pipe
-            if f <= 4:
-                stamp(im, ['w', 'w'] if f else ['ww'], [28, 30, 30, 30, 30][f], [21, 17, 13, 9, 6][f], ink)
-            # Puff out of the top, drifting off; frames 0-3 keep the last wisp so the steam never stops.
-            puff = f - 4 if f >= 4 else 3
-            stamp(im, PUFF[puff], [28, 27, 27, 26][puff], [2, 1, 0, 0][puff], ink)
+            # The claw holds a message up to a pipe on its right; the pipe sucks it in,
+            # it shoots up the pipe and puffs out of the top as steam.
+            pipe(im, ink, 29, 6, 17, 'mld')  # open mouth at the bottom, just above the claw
+            if f == 0:
+                stamp(im, LETTER, 27, 20, ink)
+            if f == 1:
+                stamp(im, LETTER, 27, 19, ink)
+                stamp(im, ['s   s'], 27, 18, ink)  # air rushing into the mouth
             if f == 2:
+                stamp(im, ['ww', 'ww'], 29, 17, ink)  # squashed into the mouth
+            if 3 <= f <= 5:
+                stamp(im, ['w', 'w'], 30, [13, 9, 6][f - 3], ink)
+            # Steam out of the top; frame 0 keeps the last wisp so it never stops dead.
+            if f >= 5 or f == 0:
+                puff = 3 if f == 0 else f - 5
+                stamp(im, PUFF[puff], [29, 28, 27, 26][puff], [3, 2, 1, 0][puff], ink)
+            if f == 4:
                 blink(im, parts)
         elif pose == 'request-received':
             # Steam comes down a pipe from above, puffs out over the held claw, which dips with the catch.
