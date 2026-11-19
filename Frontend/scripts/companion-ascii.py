@@ -11,7 +11,7 @@ the same colour-key idea as the vendored ascii-magic kit.
 The art is one still per pose, so the motion is derived from it: the parts
 are found by colour (orange claws, dark eyes on the face, the green screen
 light, the completed sparkles) and moved per frame, a few small props are
-drawn in (a message packet, sleep z's), and the whole body bobs.
+drawn in (pipes, a paper roll, sleep z's), and the whole body bobs.
 """
 import colorsys
 import json
@@ -165,18 +165,14 @@ def stamp(im: Image.Image, rows: list[str], bx: int, by: int, colours: dict[str,
 
 
 ZED = ['zzz', '  z', ' z ', 'z  ', 'zzz']
-LETTER = ['wwwww', 'wdwdw', 'wwdww', 'wwwww']  # a message: white envelope with its flap drawn in
-CAPSULE = ['c', 'b', 'c']  # pneumatic-post capsule: brass with a darker band
-# Steam puffs, growing then breaking up.
-PUFF = [[' ss ', 'swws', ' ss '], [' sss ', 'swwws', 'swwws', ' sss '], ['ss  s', 'swws ', ' s ss'], ['s   s', '  s  ']]
-# Pipe metal, tube glass, capsule brass and steam; 'd' (outline) is filled in from the pose's own dark colour.
+ROLL = ['qpppq', 'qprpq', 'qpppq']  # a paper roll: curled ends, tied with a red ribbon
+# Pipe metal and the paper roll; 'd' (outline) is filled in from the pose's own dark colour.
 METAL = {'m': (125, 132, 141, 255), 'l': (184, 190, 198, 255), 'j': (92, 98, 106, 255),
-         'g': (66, 82, 92, 255), 'c': (222, 178, 76, 255), 'b': (150, 108, 40, 255),
-         's': (201, 207, 212, 255), 'w': (242, 244, 245, 255)}
+         'p': (240, 230, 204, 255), 'q': (196, 182, 148, 255), 'r': (190, 64, 52, 255)}
 
 
 def pipe(im: Image.Image, ink: dict, bx: int, top: int, bottom: int, cols: str) -> None:
-    """A vertical steam pipe on the prop grid, rows top..bottom, with a flange at each end and a joint between."""
+    """A vertical pipe on the prop grid, rows top..bottom, with a flange at each end and a joint between."""
     for by in range(top, bottom + 1):
         stamp(im, [cols], bx, by, ink)
     for by in (top, (top + bottom) // 2, bottom):
@@ -229,31 +225,30 @@ def animate(pose: str, art: Image.Image) -> list[Image.Image]:
             if f in (6, 7):
                 blink(im, parts)
         elif pose == 'request-sent':
-            # Pneumatic post: the claw feeds the message into a glass tube on its right that runs
-            # out of the top of the frame; it is packed into a brass capsule that shoots up and away.
-            for by in range(0, 18):
-                stamp(im, ['mgm'], 29, by, ink)
-            for by in (4, 10):
-                stamp(im, ['jjj'], 29, by, ink)  # joint rings
-            stamp(im, ['djjjd'], 28, 17, ink)  # flared mouth just above the claw
+            # The claw holds a paper roll up to the mouth of a pipe that comes down from the top;
+            # the pipe pulls it in and it travels up and out of the frame.
+            pipe(im, ink, 28, 0, 15, 'dmld')
             if f == 0:
-                stamp(im, LETTER, 27, 19, ink)
+                stamp(im, ROLL, 27, 16, ink)
             if f == 1:
-                stamp(im, ['www'], 28, 18, ink)  # half way into the mouth
-            if 2 <= f <= 6:
-                stamp(im, CAPSULE, 30, [14, 10, 6, 2, -1][f - 2], ink)
+                stamp(im, ['pp', 'pp'], 29, 15, ink)  # pulled into the mouth
+            if 2 <= f <= 5:
+                stamp(im, ['pp', 'pp'], 29, [11, 7, 4, 1][f - 2], ink)
             if f == 4:
                 blink(im, parts)
         elif pose == 'request-received':
-            # Steam comes down a pipe from above, puffs out over the held claw, which dips with the catch.
+            # A paper roll comes down the same kind of pipe, drops out of the mouth and lands
+            # in the held claw, which dips with the catch.
             held = claw(10, 82)
-            if f in (4, 5):
+            if f in (5, 6):
                 shift(im, held, 0, B)
             pipe(im, ink, 2, 0, 15, 'dmld')
             if f <= 3:
-                stamp(im, ['ww', 'ww'], 3, [1, 5, 9, 12][f], ink)
-            if f >= 4:
-                stamp(im, PUFF[f - 4], 2, 16, ink)
+                stamp(im, ['pp', 'pp'], 3, [1, 5, 9, 12][f], ink)
+            if f == 4:
+                stamp(im, ROLL, 1, 16, ink)
+            if f >= 5:
+                stamp(im, ROLL, 1, 17, ink)
             if f == 7:
                 blink(im, parts)
         elif pose == 'completed':
