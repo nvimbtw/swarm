@@ -24,10 +24,10 @@ POSES = ['generating', 'request-sent', 'request-received', 'away', 'completed', 
 KEYS = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'  # the ascii-magic kit's colour keys
 COLORS = 32  # enough that small accents like the green screen light survive
 # Pixels per side. Companion draws the smallest set at least as sharp as its slot on screen,
-# so it only ever scales down; 128 is the artwork's own resolution.
+# so it only ever scales down; 128 is close to the artwork's own resolution.
 SIZES = [32, 64, 128]
 FRAMES = 8
-# Whole-pixel hop per frame, in pixels of the 32 set (4 source pixels), so motion steps instead of gliding.
+# Whole-pixel hop per frame, in pixels of the 32 set, so motion steps instead of gliding.
 BOB = [0, 0, 1, 1, 0, 0, 1, 1]
 
 Point = tuple[int, int]
@@ -149,7 +149,10 @@ def light_off(im: Image.Image, parts: Parts) -> None:
         fill(im, area, im.getpixel((area[0] - 2, (area[1] + area[3]) // 2)))
 
 
-B = 4  # one prop pixel = 4 source pixels = one pixel of the 32 set, so props stay chunky at every size
+# Every pose sits on a SIDE x SIDE canvas with room around it, so nothing is cut off when it moves.
+# One block (B source pixels) is one pixel of the 32 set: moves and props step on that grid.
+SIDE = 160
+B = SIDE // 32
 
 
 def stamp(im: Image.Image, rows: list[str], bx: int, by: int, colours: dict[str, tuple]) -> None:
@@ -177,64 +180,87 @@ def pipe(im: Image.Image, ink: dict, bx: int, top: int, bottom: int, cols: str) 
         stamp(im, ['d' + 'j' * len(cols) + 'd'], bx - 1, by, ink)
 
 
+def pad(art: Image.Image) -> tuple[Image.Image, int, int]:
+    """Centre the art on a SIDE x SIDE canvas, offset on the block grid, so moves and props never hit the edge."""
+    im = Image.new('RGBA', (SIDE, SIDE))
+    ox = (SIDE - art.width) // 2 // B * B
+    oy = (SIDE - art.height) // 2 // B * B
+    im.paste(art, (ox, oy))
+    return im, ox, oy
+
+
 def animate(pose: str, art: Image.Image) -> list[Image.Image]:
-    """Eight frames for a pose, each a copy of the still with its parts moved."""
-    parts = Parts(art)
+    """Eight frames for a pose, each a copy of the padded still with its parts moved.
+
+    Claw positions are given in the artwork's own pixels; props are placed on the
+    32 x 32 block grid of the padded canvas.
+    """
+    if pose == 'request-received':
+        # The source has a stray light line in its first column, left over from the crop.
+        fill(art, (0, 0, 0, art.height - 1), (0, 0, 0, 0))
+    still, ox, oy = pad(art)
+    parts = Parts(still)
     ink = {**METAL, 'd': parts.dark_colour, 'z': parts.face_colour}
+
+    def claw(x: int, y: int) -> set[Point]:
+        return parts.claw_at(x + ox, y + oy)
+
     out = []
     for f in range(FRAMES):
-        im = art.copy()
+        im = still.copy()
         if pose == 'generating':
             # Typing: the claws take turns on the keys, the screen light flickers with the output.
-            left, right = parts.claw_at(60, 100), parts.claw_at(105, 95)
-            shift(im, left if f % 2 == 0 else right, 0, -4)
+            left, right = claw(60, 100), claw(105, 95)
+            shift(im, left if f % 2 == 0 else right, 0, -B)
             if f in (2, 3, 6):
                 light_off(im, parts)
             if f == 5:
                 blink(im, parts)
         elif pose == 'away':
             # Idle at the keyboard: a slow peck now and then, a long blink.
-            left, right = parts.claw_at(60, 95), parts.claw_at(100, 90)
+            left, right = claw(60, 95), claw(100, 90)
             if f in (1, 2):
                 shift(im, left, 0, -B)
-            if f in (5,):
+            if f == 5:
                 shift(im, right, 0, -B)
             if f in (6, 7):
                 blink(im, parts)
         elif pose == 'request-sent':
-            # The claw pumps; steam climbs a chimney out of the back of the shell and puffs off the top.
-            claw = parts.claw_at(120, 95)
-            if f in (0, 1):
-                shift(im, claw, 0, -B)
-            pipe(im, ink, 1, 4, 12, 'dmld')
-            if f <= 3:
-                stamp(im, ['ww', 'ww'], 2, [10, 8, 6, 4][f], ink)
-            # Puff out the top, drifting off; frames 0-2 keep the last wisp so the steam never stops.
-            puff = f - 3 if f >= 3 else 3
-            stamp(im, PUFF[min(puff, 3)], [1, 1, 2, 3, 4][min(puff, 4)], 0, ink)
-            if f == 6:
+            # The claw hands steam into a pipe on its right: pull back, push, and a pulse
+            # runs along the pipe, up, and puffs out of the top.
+            held = claw(120, 95)
+            if f in (6, 7):
+                shift(im, held, -B, 0)
+            pipe(im, ink, 29, 6, 22, 'mld')
+            stamp(im, ['ddd', 'lll', 'mmm', 'ddd'], 27, 20, ink)  # elbow from the claw into the pipe
+            if f <= 4:
+                stamp(im, ['w', 'w'] if f else ['ww'], [28, 30, 30, 30, 30][f], [21, 17, 13, 9, 6][f], ink)
+            # Puff out of the top, drifting off; frames 0-3 keep the last wisp so the steam never stops.
+            puff = f - 4 if f >= 4 else 3
+            stamp(im, PUFF[puff], [28, 27, 27, 26][puff], [2, 1, 0, 0][puff], ink)
+            if f == 2:
                 blink(im, parts)
         elif pose == 'request-received':
             # Steam comes down a pipe from above, puffs out over the held claw, which dips with the catch.
-            claw = parts.claw_at(10, 82)
+            held = claw(10, 82)
             if f in (4, 5):
-                shift(im, claw, 0, B)
-            pipe(im, ink, 0, 0, 13, 'dmld')
+                shift(im, held, 0, B)
+            pipe(im, ink, 2, 0, 15, 'dmld')
             if f <= 3:
-                stamp(im, ['ww', 'ww'], 1, [1, 4, 7, 10][f], ink)
-            if 4 <= f <= 7:
-                stamp(im, PUFF[f - 4], 0, 14, ink)
+                stamp(im, ['ww', 'ww'], 3, [1, 5, 9, 12][f], ink)
+            if f >= 4:
+                stamp(im, PUFF[f - 4], 2, 16, ink)
             if f == 7:
                 blink(im, parts)
         elif pose == 'completed':
             # Celebrate: claws up together, the sparkles flash.
-            sparkles = {p for p in parts.light if p[0] >= 108 and p[1] <= 45}
+            sparkles = {p for p in parts.light if p[0] >= 108 + ox and p[1] <= 45 + oy}
             if f % 2:
                 for p in sparkles:
                     im.putpixel(p, (0, 0, 0, 0))
             if f in (1, 2, 5, 6):
-                for claw in parts.claws[:2]:
-                    shift(im, claw, 0, -4)
+                for c in parts.claws[:2]:
+                    shift(im, c, 0, -B)
             if f == 3:
                 blink(im, parts)
         elif pose == 'offline':
@@ -242,7 +268,7 @@ def animate(pose: str, art: Image.Image) -> list[Image.Image]:
             for start in (0, 4):
                 step = (f - start) % FRAMES
                 if step < 4:
-                    stamp(im, ZED, 23 + step, 9 - step * 2, ink)
+                    stamp(im, ZED, 21 + step, 12 - step * 2, ink)
             if f >= 4:
                 light_off(im, parts)
         out.append(im)
@@ -250,14 +276,6 @@ def animate(pose: str, art: Image.Image) -> list[Image.Image]:
 
 
 # ── pixelating ────────────────────────────────────────────────────────
-
-def square(art: Image.Image) -> Image.Image:
-    # Centre on a square canvas (as object-contain did) so every pose shares one grid.
-    side = max(art.size)
-    im = Image.new('RGBA', (side, side))
-    im.paste(art, ((side - art.width) // 2, (side - art.height) // 2))
-    return im
-
 
 def palette(images: list[Image.Image]) -> tuple[list[str], list[list[int | None]]]:
     """The pose's main colours across all frames, and each frame's per-pixel palette index (None = transparent)."""
@@ -302,13 +320,12 @@ def main() -> None:
     colors = {}
     for pose in POSES:
         still = Image.open(ROOT / 'public' / 'companion' / f'{pose}-128.webp').convert('RGBA')
-        colors[pose] = palette([square(im) for im in animate(pose, still)])
-    side = {pose: max(Image.open(ROOT / 'public' / 'companion' / f'{pose}-128.webp').size) for pose in POSES}
+        colors[pose] = palette(animate(pose, still))
     for pixels in SIZES:
         out.append(f'  {pixels}: {{')
         for pose in POSES:
             hexes, owners = colors[pose]
-            frames = [frame(side[pose], owner, pixels, BOB[i] * pixels / 32) for i, owner in enumerate(owners)]
+            frames = [frame(SIDE, owner, pixels, BOB[i] * pixels / 32) for i, owner in enumerate(owners)]
             assert all(len(line) == pixels for f in frames for line in f.split('\n')), pose
             out.append(f"    '{pose}': {{")
             out.append(f'      palette: {json.dumps(hexes)},')
