@@ -166,10 +166,12 @@ def stamp(im: Image.Image, rows: list[str], bx: int, by: int, colours: dict[str,
 
 ZED = ['zzz', '  z', ' z ', 'z  ', 'zzz']
 LETTER = ['wwwww', 'wdwdw', 'wwdww', 'wwwww']  # a message: white envelope with its flap drawn in
+CAPSULE = ['c', 'b', 'c']  # pneumatic-post capsule: brass with a darker band
 # Steam puffs, growing then breaking up.
 PUFF = [[' ss ', 'swws', ' ss '], [' sss ', 'swwws', 'swwws', ' sss '], ['ss  s', 'swws ', ' s ss'], ['s   s', '  s  ']]
-# Pipe metal and steam; 'd' (outline) is filled in from the pose's own dark colour.
+# Pipe metal, tube glass, capsule brass and steam; 'd' (outline) is filled in from the pose's own dark colour.
 METAL = {'m': (125, 132, 141, 255), 'l': (184, 190, 198, 255), 'j': (92, 98, 106, 255),
+         'g': (66, 82, 92, 255), 'c': (222, 178, 76, 255), 'b': (150, 108, 40, 255),
          's': (201, 207, 212, 255), 'w': (242, 244, 245, 255)}
 
 
@@ -227,22 +229,19 @@ def animate(pose: str, art: Image.Image) -> list[Image.Image]:
             if f in (6, 7):
                 blink(im, parts)
         elif pose == 'request-sent':
-            # The claw holds a message up to a pipe on its right; the pipe sucks it in,
-            # it shoots up the pipe and puffs out of the top as steam.
-            pipe(im, ink, 29, 6, 17, 'mld')  # open mouth at the bottom, just above the claw
+            # Pneumatic post: the claw feeds the message into a glass tube on its right that runs
+            # out of the top of the frame; it is packed into a brass capsule that shoots up and away.
+            for by in range(0, 18):
+                stamp(im, ['mgm'], 29, by, ink)
+            for by in (4, 10):
+                stamp(im, ['jjj'], 29, by, ink)  # joint rings
+            stamp(im, ['djjjd'], 28, 17, ink)  # flared mouth just above the claw
             if f == 0:
-                stamp(im, LETTER, 27, 20, ink)
-            if f == 1:
                 stamp(im, LETTER, 27, 19, ink)
-                stamp(im, ['s   s'], 27, 18, ink)  # air rushing into the mouth
-            if f == 2:
-                stamp(im, ['ww', 'ww'], 29, 17, ink)  # squashed into the mouth
-            if 3 <= f <= 5:
-                stamp(im, ['w', 'w'], 30, [13, 9, 6][f - 3], ink)
-            # Steam out of the top; frame 0 keeps the last wisp so it never stops dead.
-            if f >= 5 or f == 0:
-                puff = 3 if f == 0 else f - 5
-                stamp(im, PUFF[puff], [29, 28, 27, 26][puff], [3, 2, 1, 0][puff], ink)
+            if f == 1:
+                stamp(im, ['www'], 28, 18, ink)  # half way into the mouth
+            if 2 <= f <= 6:
+                stamp(im, CAPSULE, 30, [14, 10, 6, 2, -1][f - 2], ink)
             if f == 4:
                 blink(im, parts)
         elif pose == 'request-received':
