@@ -27,7 +27,8 @@ COLORS = 32  # enough that small accents like the green screen light survive
 # so it only ever scales down; 128 is the artwork's own resolution.
 SIZES = [32, 64, 128]
 FRAMES = 8
-BOB = [0, 0.5, 1, 0.5] * 2  # vertical sample offset per frame, in 1/32 of the height so every set bobs alike
+# Whole-pixel hop per frame, in pixels of the 32 set (4 source pixels), so motion steps instead of gliding.
+BOB = [0, 0, 1, 1, 0, 0, 1, 1]
 
 Point = tuple[int, int]
 
@@ -148,28 +149,38 @@ def light_off(im: Image.Image, parts: Parts) -> None:
         fill(im, area, im.getpixel((area[0] - 2, (area[1] + area[3]) // 2)))
 
 
-def stamp(im: Image.Image, rows: list[str], x0: int, y0: int, colours: dict[str, tuple]) -> None:
-    """Draw a tiny sprite; each character is a 2x2 block so props read at small sizes."""
-    px = im.load()
+B = 4  # one prop pixel = 4 source pixels = one pixel of the 32 set, so props stay chunky at every size
+
+
+def stamp(im: Image.Image, rows: list[str], bx: int, by: int, colours: dict[str, tuple]) -> None:
+    """Draw a sprite on the prop grid at block (bx, by); each character is one B x B block."""
     for r, row in enumerate(rows):
         for c, ch in enumerate(row):
-            if ch == ' ':
-                continue
-            for dx in (0, 1):
-                for dy in (0, 1):
-                    x, y = x0 + c * 2 + dx, y0 + r * 2 + dy
-                    if 0 <= x < im.width and 0 <= y < im.height:
-                        px[x, y] = colours[ch]
+            if ch != ' ':
+                x, y = (bx + c) * B, (by + r) * B
+                fill(im, (x, y, x + B - 1, y + B - 1), colours[ch])
 
 
-PACKET = ['zzzzz', 'zgggz', 'zgggz', 'zzzzz']  # a little message: the screen-light green in a light frame
 ZED = ['zzz', '  z', ' z ', 'z  ', 'zzz']
+# Steam puffs, growing then breaking up.
+PUFF = [[' ss ', 'swws', ' ss '], [' sss ', 'swwws', 'swwws', ' sss '], ['ss  s', 'swws ', ' s ss'], ['s   s', '  s  ']]
+# Pipe metal and steam; 'd' (outline) is filled in from the pose's own dark colour.
+METAL = {'m': (125, 132, 141, 255), 'l': (184, 190, 198, 255), 'j': (92, 98, 106, 255),
+         's': (201, 207, 212, 255), 'w': (242, 244, 245, 255)}
+
+
+def pipe(im: Image.Image, ink: dict, bx: int, top: int, bottom: int, cols: str) -> None:
+    """A vertical steam pipe on the prop grid, rows top..bottom, with a flange at each end and a joint between."""
+    for by in range(top, bottom + 1):
+        stamp(im, [cols], bx, by, ink)
+    for by in (top, (top + bottom) // 2, bottom):
+        stamp(im, ['d' + 'j' * len(cols) + 'd'], bx - 1, by, ink)
 
 
 def animate(pose: str, art: Image.Image) -> list[Image.Image]:
     """Eight frames for a pose, each a copy of the still with its parts moved."""
     parts = Parts(art)
-    ink = {'d': parts.dark_colour, 'g': parts.green_colour or parts.face_colour, 'z': parts.face_colour}
+    ink = {**METAL, 'd': parts.dark_colour, 'z': parts.face_colour}
     out = []
     for f in range(FRAMES):
         im = art.copy()
@@ -185,27 +196,35 @@ def animate(pose: str, art: Image.Image) -> list[Image.Image]:
             # Idle at the keyboard: a slow peck now and then, a long blink.
             left, right = parts.claw_at(60, 95), parts.claw_at(100, 90)
             if f in (1, 2):
-                shift(im, left, 0, -3)
+                shift(im, left, 0, -B)
             if f in (5,):
-                shift(im, right, 0, -3)
+                shift(im, right, 0, -B)
             if f in (6, 7):
                 blink(im, parts)
         elif pose == 'request-sent':
-            # Wind up, push, and the message rises off over the shell (clear of the eyes).
+            # The claw pumps; steam climbs a chimney out of the back of the shell and puffs off the top.
             claw = parts.claw_at(120, 95)
-            shift(im, claw, [0, -3, -5, -3, 2, 1, 0, 0][f], 0)
-            if 4 <= f <= 7:
-                stamp(im, PACKET, 110 + (f - 4) * 2, 62 - (f - 4) * 16, ink)
-            if f == 1:
+            if f in (0, 1):
+                shift(im, claw, 0, -B)
+            pipe(im, ink, 1, 4, 12, 'dmld')
+            if f <= 3:
+                stamp(im, ['ww', 'ww'], 2, [10, 8, 6, 4][f], ink)
+            # Puff out the top, drifting off; frames 0-2 keep the last wisp so the steam never stops.
+            puff = f - 3 if f >= 3 else 3
+            stamp(im, PUFF[min(puff, 3)], [1, 1, 2, 3, 4][min(puff, 4)], 0, ink)
+            if f == 6:
                 blink(im, parts)
         elif pose == 'request-received':
-            # A message drops in from above and lands in the held claw, which dips with the catch.
+            # Steam comes down a pipe from above, puffs out over the held claw, which dips with the catch.
             claw = parts.claw_at(10, 82)
+            if f in (4, 5):
+                shift(im, claw, 0, B)
+            pipe(im, ink, 0, 0, 13, 'dmld')
             if f <= 3:
-                stamp(im, PACKET, 4, 22 + f * 12, ink)
-            if f == 4:
-                shift(im, claw, 0, 3)
-            if f == 6:
+                stamp(im, ['ww', 'ww'], 1, [1, 4, 7, 10][f], ink)
+            if 4 <= f <= 7:
+                stamp(im, PUFF[f - 4], 0, 14, ink)
+            if f == 7:
                 blink(im, parts)
         elif pose == 'completed':
             # Celebrate: claws up together, the sparkles flash.
@@ -223,7 +242,7 @@ def animate(pose: str, art: Image.Image) -> list[Image.Image]:
             for start in (0, 4):
                 step = (f - start) % FRAMES
                 if step < 4:
-                    stamp(im, ZED, 92 + step * 4, 40 - step * 9, ink)
+                    stamp(im, ZED, 23 + step, 9 - step * 2, ink)
             if f >= 4:
                 light_off(im, parts)
         out.append(im)
