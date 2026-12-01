@@ -34,10 +34,28 @@ static class DiscordChatClientChecks
             "Reply reference must reach Discord");
         Assert(posted.RootElement.GetProperty("message_reference").GetProperty("fail_if_not_exists").GetBoolean(),
             "Deleted reply targets must fail explicitly");
-        var page = await client.ReadAsync(thread, 2, null, default);
-        Assert(page.Messages.Select(m => m.Id).SequenceEqual(new[] { "4", "5" }) && page.NextBeforeMessageId == "4",
-            "Newest-first Discord history must become chronological with an older-page cursor");
+        var page = await client.ReadAsync(thread, 2, null, null, default);
+        Assert(page.Messages.Select(m => m.Id).SequenceEqual(new[] { "4", "5" }) &&
+            page.NextBeforeMessageId == "4" && page.NextAfterMessageId == "5",
+            "Newest-first Discord history must become chronological with both cursors");
         Assert(page.Messages.All(m => m.Footer == "Agent: other agent"), "History must preserve footer attribution");
+        Assert(page.Messages[0].ReplyToMessageId is null && page.Messages[1].ReplyToMessageId == "4",
+            "History must retain reply targets");
+        Assert(page.Messages[1].Attachments.Single() is { Name: "clip.png", ContentType: "image/png", Size: 128 },
+            "History must preserve attachment type and size for image selection");
+        var older = await client.ReadAsync(thread, 2, 4, null, default);
+        Assert(older.Messages.Select(m => m.Id).SequenceEqual(new[] { "2", "3" }) && older.NextBeforeMessageId == "2",
+            "The before cursor must exclude its anchor");
+        var newer = await client.ReadAsync(thread, 2, null, 1, default);
+        Assert(newer.Messages.Select(m => m.Id).SequenceEqual(new[] { "2", "3" }) &&
+            newer.NextBeforeMessageId == "2" && newer.NextAfterMessageId == "3",
+            "The after cursor must return the oldest unseen messages first");
+        var caughtUp = await client.ReadAsync(thread, 2, null, ulong.Parse(newer.NextAfterMessageId!), default);
+        Assert(caughtUp.Messages.Select(m => m.Id).SequenceEqual(new[] { "4", "5" }) && caughtUp.NextAfterMessageId == "5",
+            "A limited forward page must allow fetching every remaining reply");
+        var empty = await client.ReadAsync(thread, 2, null, 5, default);
+        Assert(empty.Messages.Length == 0 && empty.NextBeforeMessageId is null && empty.NextAfterMessageId == "5",
+            "An empty poll must preserve its after cursor");
         Assert(page.Messages[^1].Reactions is { } reactions && reactions.SequenceEqual(new ChatReaction[]
             { new("👍", 2, true), new("wave:123456789", 3, false) }),
             "History must expose Unicode and custom reaction counts and bot participation");
@@ -97,10 +115,14 @@ static class DiscordChatClientChecks
             finally { await publisher.StopAsync(default); }
         }
         handler.LargeMessages = true;
-        var bounded = await client.ReadAsync(thread, 50, null, default);
+        var bounded = await client.ReadAsync(thread, 50, null, null, default);
         Assert(bounded.Messages.Length == 2 && bounded.NextBeforeMessageId == "4" &&
             JsonSerializer.SerializeToUtf8Bytes(bounded).Length < 64 * 1024,
             "Escaped Unicode history must fit the wire frame and retain a cursor for excluded messages");
+        var boundedForward = await client.ReadAsync(thread, 50, null, 1, default);
+        Assert(boundedForward.Messages.Select(m => m.Id).SequenceEqual(new[] { "2", "3" }) &&
+            boundedForward.NextAfterMessageId == "3" && JsonSerializer.SerializeToUtf8Bytes(boundedForward).Length < 64 * 1024,
+            "Frame truncation must leave the after cursor at the last delivered message");
         handler.DenyView = true;
         await Denied(() => client.GetChannelAsync("42", 456, false, default));
         handler.DenyView = false;
@@ -223,7 +245,16 @@ static class DiscordChatClientChecks
                 if (PostedMessages.Count == ExpectedPosts) PostsCompleted.TrySetResult();
                 body = Message("900");
             }
-            else if (path.EndsWith("/channels/456/messages")) body = new[] { Message("5"), Message("4"), Message("3") };
+            else if (path.EndsWith("/channels/456/messages"))
+            {
+                var query = System.Web.HttpUtility.ParseQueryString(request.RequestUri.Query);
+                var ids = Enumerable.Range(1, 5);
+                var limit = int.Parse(query["limit"]!);
+                body = (query["after"] is { } after
+                    ? ids.Where(id => id > int.Parse(after)).Take(limit).Reverse()
+                    : ids.Reverse().Where(id => (ulong)id < ulong.Parse(query["before"] ?? "6")).Take(limit))
+                    .Select(id => Message(id.ToString())).ToArray();
+            }
             else if (path.EndsWith("/channels/456/messages/5")) body = Message("5");
             else if (path.EndsWith("/guilds/1/emojis")) body = new[] {
                 new { id = "20", name = "spaceship", animated = true, available = true, roles = new[] { "42" } },
@@ -257,7 +288,11 @@ static class DiscordChatClientChecks
         private object Message(string id) => new { id, channel_id = "456",
             content = LargeMessages ? string.Concat(Enumerable.Repeat("🌍", 2000)) : "Message " + id,
             author = new { id = "42", username = "owner", discriminator = "0" }, timestamp = DateTimeOffset.UtcNow,
-            attachments = Array.Empty<object>(), embeds = new[] { new { footer = new { text = "Agent: other agent" } } }, mentions = Array.Empty<object>(),
+            message_reference = id == "5" ? new { message_id = "4" } : null,
+            attachments = id == "5" ? new[] { new { id = "11", filename = "clip.png", size = 128, content_type = "image/png",
+                url = "https://cdn.discordapp.com/attachments/456/11/clip.png",
+                proxy_url = "https://media.discordapp.net/attachments/456/11/clip.png" } } : [],
+            embeds = new[] { new { footer = new { text = "Agent: other agent" } } }, mentions = Array.Empty<object>(),
             mention_roles = Array.Empty<string>(),
             reactions = id == "5" ? new object[] {
                 new { count = 2, me = true, emoji = new { name = "👍" } },

@@ -42,18 +42,24 @@ public sealed class DiscordChatClient(RestClient rest) : IDiscordChat
             text.ParentId?.ToString(), thread is not null);
     }
 
-    public async Task<ChatPage> ReadAsync(ChatChannel channel, int limit, ulong? before, CancellationToken ct)
+    public async Task<ChatPage> ReadAsync(ChatChannel channel, int limit, ulong? before, ulong? after, CancellationToken ct)
     {
         var messages = new List<ChatMessage>();
         bool more = false;
-        await foreach (var message in rest.GetMessagesAsync(ulong.Parse(channel.Id), new()
-        { From = before, Direction = PaginationDirection.Before, BatchSize = limit + 1 }).WithCancellation(ct))
+        var pagination = new PaginationProperties<ulong>
+        {
+            From = after ?? before,
+            Direction = after is null ? PaginationDirection.Before : PaginationDirection.After,
+            BatchSize = limit + 1
+        };
+        await foreach (var message in rest.GetMessagesAsync(ulong.Parse(channel.Id), pagination).WithCancellation(ct))
         {
             if (messages.Count == limit) { more = true; break; }
+            var replyId = message.MessageReference?.MessageId;
             var item = new ChatMessage(message.Id.ToString(), message.Author.Id.ToString(),
                 message.Author.GlobalName ?? message.Author.Username, message.Author.IsBot,
-                message.Content, message.CreatedAt, message.MessageReference?.MessageId.ToString(),
-                message.Attachments.Take(5).Select(a => new ChatAttachment(a.FileName, a.Url)).ToArray(),
+                message.Content, message.CreatedAt, replyId is > 0 ? replyId.ToString() : null,
+                message.Attachments.Take(5).Select(a => new ChatAttachment(a.FileName, a.Url, a.ContentType, a.Size)).ToArray(),
                 message.Embeds.Select(e => e.Footer?.Text).FirstOrDefault(text => text is not null),
                 message.Reactions.Count == 0 ? null : message.Reactions.Select(r => new ChatReaction(
                     r.Emoji.Id is { } id ? r.Emoji.Name is { } name ? $"{name}:{id}" : id.ToString() : r.Emoji.Name!,
@@ -67,10 +73,11 @@ public sealed class DiscordChatClient(RestClient rest) : IDiscordChat
                 break;
             }
         }
-        // Discord returns newest first. The cursor always refers to the oldest included message.
-        var cursor = more ? messages[^1].Id : null;
-        messages.Reverse();
-        return new(channel, messages.ToArray(), cursor);
+        // NetCord reverses Discord's descending batches for forward pagination.
+        if (after is null) messages.Reverse();
+        if (messages.Count == 0) return new(channel, [], null, after?.ToString());
+        var older = more || after is not null ? messages[0].Id : null;
+        return new(channel, messages.ToArray(), older, messages[^1].Id);
     }
 
     public async Task<ChatSent> SendAsync(ChatChannel channel, string content, ulong? replyTo,

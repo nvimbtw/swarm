@@ -145,7 +145,7 @@ class Connector:
         if kind in WORKSPACE_OPERATIONS:
             fields = WORKSPACE_FIELDS
         elif kind in {"discord.channel", "discord.read", "discord.send"}:
-            fields = {"channelId", "content", "replyToMessageId", "limit", "beforeMessageId"}
+            fields = {"channelId", "content", "replyToMessageId", "limit", "beforeMessageId", "afterMessageId"}
         elif kind == "discord.react":
             fields = {"channelId", "messageId", "emoji"}
         elif kind == "discord.emojis":

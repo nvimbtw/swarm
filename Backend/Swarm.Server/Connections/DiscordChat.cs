@@ -8,16 +8,17 @@ namespace Swarm.Server.Connections;
 
 public sealed class ChatException(string code) : Exception(code);
 public sealed record ChatRequest(Guid SessionId, string ChannelId, string? Content = null,
-    string? ReplyToMessageId = null, int Limit = 20, string? BeforeMessageId = null,
+    string? ReplyToMessageId = null, int Limit = 20, string? BeforeMessageId = null, string? AfterMessageId = null,
     string? MessageId = null, string? Emoji = "👍", string? Query = null, string? AfterEmojiId = null);
 public sealed record ChatChannel(string Id, string GuildId, string Name, string? ParentId, bool IsThread);
-public sealed record ChatAttachment(string Name, string Url);
+public sealed record ChatAttachment(string Name, string Url, string? ContentType = null, long? Size = null);
 public sealed record ChatReaction(string Emoji, int Count, bool BotReacted);
 public sealed record ChatMessage(string Id, string AuthorId, string AuthorName, bool IsBot,
     string Content, DateTimeOffset CreatedAt, string? ReplyToMessageId, ChatAttachment[] Attachments,
     string? Footer = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ChatReaction[]? Reactions = null);
-public sealed record ChatPage(ChatChannel Channel, ChatMessage[] Messages, string? NextBeforeMessageId);
+public sealed record ChatPage(ChatChannel Channel, ChatMessage[] Messages, string? NextBeforeMessageId,
+    string? NextAfterMessageId);
 public sealed record ChatSent(string ChannelId, string MessageId, string Url);
 public sealed record ChatReacted(string ChannelId, string MessageId, string Emoji);
 public sealed record ChatGuildEmoji(string Id, string Name, bool Animated, bool RoleRestricted,
@@ -61,7 +62,7 @@ public interface IDiscordChat
 {
     Task<ChatChannel> GetChannelAsync(string ownerId, ulong channelId, bool write, CancellationToken ct,
         ChatReactionTarget? reaction = null);
-    Task<ChatPage> ReadAsync(ChatChannel channel, int limit, ulong? before, CancellationToken ct);
+    Task<ChatPage> ReadAsync(ChatChannel channel, int limit, ulong? before, ulong? after, CancellationToken ct);
     Task<ChatSent> SendAsync(ChatChannel channel, string content, ulong? replyTo,
         AgentAttribution attribution, CancellationToken ct);
     Task<ChatReacted> ReactAsync(ChatChannel channel, ChatReactionTarget reaction, CancellationToken ct);
@@ -78,10 +79,11 @@ public sealed class DiscordChatService(SessionRegistry sessions, IDiscordChat di
         bool write = kind == "discord.send";
         if (kind is not ("discord.channel" or "discord.read" or "discord.send" or "discord.react" or "discord.emojis"))
             throw new ChatException("unknown_message_type");
-        if (request.Limit is < 1 or > 50 || (write &&
+        if (request.Limit is < 1 or > 50 || (request.BeforeMessageId is not null && request.AfterMessageId is not null) || (write &&
             (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > 1800)))
             throw new ChatException("invalid_request");
         ulong? before = request.BeforeMessageId is null ? null : ParseId(request.BeforeMessageId);
+        ulong? after = request.AfterMessageId is null ? null : ParseId(request.AfterMessageId);
         ulong? replyTo = request.ReplyToMessageId is null ? null : ParseId(request.ReplyToMessageId);
         var reaction = kind == "discord.react" ? ChatReactionTarget.Parse(ParseId(request.MessageId), request.Emoji) : null;
         if (kind == "discord.emojis" && request.Query is { Length: > 32 })
@@ -92,7 +94,7 @@ public sealed class DiscordChatService(SessionRegistry sessions, IDiscordChat di
         if (sessions.FindConnected(connectionId, request.SessionId) != session)
             throw new ChatException("session_unavailable_or_not_allowed");
         if (kind == "discord.channel") return channel;
-        if (kind == "discord.read") return await discord.ReadAsync(channel, request.Limit, before, ct);
+        if (kind == "discord.read") return await discord.ReadAsync(channel, request.Limit, before, after, ct);
         if (kind == "discord.emojis") return await discord.ListEmojisAsync(channel, request.Query?.Trim(), request.Limit, afterEmoji, ct);
         if (reaction is not null) return await discord.ReactAsync(channel, reaction, ct);
         return await discord.SendAsync(channel, request.Content!, replyTo, AgentAttribution.FromSession(session), ct);
