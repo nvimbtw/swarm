@@ -6,8 +6,6 @@ using Swarm.Server.Connections;
 
 namespace DiscordBot.Commands;
 
-public enum AgentDelivery { Queue, Inject }
-
 public sealed class AgentCommand(AgentRouter agents, SessionRegistry sessions) : ApplicationCommandModule<ApplicationCommandContext>
 {
     [SlashCommand("agent", "Send a prompt to a connected coding session")]
@@ -20,8 +18,9 @@ public sealed class AgentCommand(AgentRouter agents, SessionRegistry sessions) :
             AutocompleteProviderType = typeof(AgentModelAutocomplete), MaxLength = 100)] string? model = null,
         [SlashCommandParameter(Name = "reasoning", Description = "Reasoning level supported by the selected model",
             AutocompleteProviderType = typeof(AgentReasoningAutocomplete), MaxLength = 40)] string? reasoning = null,
-        [SlashCommandParameter(Name = "delivery", Description = "Queue by default; inject steers an active turn")]
-            AgentDelivery delivery = AgentDelivery.Queue)
+        [SlashCommandParameter(Name = "delivery", Description = "Queue by default; inject steers an active turn",
+            AutocompleteProviderType = typeof(AgentDeliveryAutocomplete), MaxLength = 10)]
+            string delivery = "queue")
     {
         await RespondAsync(InteractionCallback.DeferredMessage());
         string content;
@@ -40,11 +39,11 @@ public sealed class AgentCommand(AgentRouter agents, SessionRegistry sessions) :
             });
             var result = await agents.SubmitAsync(new(Context.User.Id.ToString(), Context.Channel.Id,
                     PromptMessageId: receipt.Id),
-                new(sessionId, prompt, delivery == AgentDelivery.Inject ? "inject" : "queue", model, reasoning));
+                new(sessionId, prompt, delivery.ToLowerInvariant(), model, reasoning));
             content = result.Status switch
             {
                 "queued" => $"Queued on the local connector. Request `{result.RequestId}`. " +
-                    "The result will be posted in this channel. Approvals stay in local Codex.",
+                    "The result will be posted in this channel. Approvals stay in the local harness.",
                 "injected" => $"Injected into the active Codex turn. Request `{result.RequestId}`. " +
                     "The active turn’s result will be posted in this channel.",
                 _ => $"Request `{result.RequestId}`: " + AgentMessagePresentation.ResultText(

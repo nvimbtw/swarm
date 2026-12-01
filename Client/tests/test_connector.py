@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 
+from swarm_client.claude import session_hook
 from swarm_client.cli import rpc
+from swarm_client.harness import IDENTITY_ENV
 from swarm_client.storage import backend_origin
 from swarm_client.backend import BackendError, BackendLink
 from swarm_client.service import Connector
@@ -166,7 +168,8 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.origin = (await asyncio.wait_for(self.backend.stdout.readline(), 15)).decode().strip()
         self.assertTrue(self.origin.startswith("http://127.0.0.1:"), self.origin)
         self.daemon = await CodexDaemon(Path(self.temp.name)).start()
-        environment = {**os.environ, "CODEX_HOME": self.temp.name}
+        self.environment = {key: value for key, value in os.environ.items() if key not in IDENTITY_ENV.values()}
+        environment = {**self.environment, "CODEX_HOME": self.temp.name}
         self.service = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "swarm_client.cli", "--home", str(self.home), "serve",
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
@@ -338,8 +341,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.pair()
         thread_id = str(uuid.uuid4())
         async def cli(*extra, thread_env=thread_id):
-            env = dict(os.environ)
-            env.pop("CODEX_THREAD_ID", None)
+            env = dict(self.environment)
             if thread_env:
                 env["CODEX_THREAD_ID"] = thread_env
             process = await asyncio.create_subprocess_exec(sys.executable, "-m", "swarm_client.cli",
@@ -364,6 +366,162 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["delivery"]["state"], "registration_only")
         self.assertEqual(metadata["session"]["registration"]["sessionId"],
                          controlled["session"]["registration"]["sessionId"])
+
+    async def submit_harness_prompt(self, session_id, prompt, sender="discord-test-owner", **extra):
+        async with self.http.post(self.origin + "/test/agent/" + sender, json={
+            "sessionId": session_id, "prompt": prompt, **extra,
+        }) as response:
+            return response.status, await response.json()
+
+    async def terminal_event(self, request_id):
+        for _ in range(100):
+            async with self.http.get(self.origin + "/test/agent-events") as response:
+                events = await response.json()
+            for item in events:
+                if item["update"]["requestId"] == request_id and item["update"]["status"] != "started":
+                    return item["update"]
+            await asyncio.sleep(0.05)
+        self.fail(f"No terminal event for {request_id}")
+
+    async def test_t3_control_uses_exact_thread_and_correlates_results_without_replay(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        await self.pair()
+        workspace = Path(self.temp.name)
+        thread_id = "thread:project:" + str(uuid.uuid4())
+        executable = workspace / "t3"
+        fixture = (Path(__file__).parent / "fixtures/t3_cli.py").read_text()
+        executable.write_text(f"#!{sys.executable}\n" + fixture)
+        executable.chmod(0o700)
+        state = workspace / "t3_state.json"
+        state.write_text(json.dumps({"id": thread_id, "workspace": str(workspace)}))
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "swarm_client.cli", "--home", str(self.home),
+            "connect", "--backend", self.origin, "--project", "swarm", "--workspace", str(workspace),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.environment, "CODEX_THREAD_ID": str(uuid.uuid4()),
+                 "T3CODE_THREAD_ID": thread_id, "T3CODE_CLI_PATH": str(executable)})
+        output, error = await process.communicate()
+        self.assertFalse(error, error.decode())
+        attachment = json.loads(output)
+        self.assertTrue(attachment["delivery"]["ready"], attachment)
+        self.assertFalse(attachment["mcp"]["ready"])
+        session = attachment["session"]["registration"]
+        self.assertEqual(session["harness"], "t3")
+        session_id = session["sessionId"]
+
+        wrong = await self.call("connect", name="wrong", project="swarm", harness="t3", control=True,
+            mode="solo", workspace=str(workspace / "wrong"), harness_session_id=thread_id, t3_cli=str(executable))
+        self.assertEqual(wrong["error"], "t3_workspace_mismatch")
+        server_config = attachment["mcp"]["server_config"]
+        params = StdioServerParameters(**server_config, env={**self.environment, "T3CODE_THREAD_ID": thread_id})
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                result = await client.call_tool("swarm_status")
+                self.assertEqual(json.loads(result.content[0].text)["session"]["sessionId"], session_id)
+        await self.eventually(lambda data: data["backends"][0]["sessions"][0]["mcp"]["ready"])
+
+        status, _ = await self.submit_harness_prompt(session_id, "prompt", sender="another-user")
+        self.assertEqual(status, 400)
+        _, unsupported = await self.submit_harness_prompt(session_id, "prompt", delivery="inject")
+        self.assertEqual(unsupported["error"], "unsupported_delivery_use_queue")
+        _, unsupported = await self.submit_harness_prompt(session_id, "prompt", model="not-available")
+        self.assertEqual(unsupported["error"], "unsupported_model_or_reasoning")
+        for prompt, expected in (("T3 prompt", "completed"), ("lost result", "unknown"), ("needs approval", "unknown")):
+            _, queued = await self.submit_harness_prompt(session_id, prompt)
+            self.assertEqual(queued["status"], "queued")
+            event = await self.terminal_event(queued["requestId"])
+            self.assertEqual(event["status"], expected)
+            if expected == "completed":
+                self.assertIn("T3 final answer", event["output"])
+        self.assertEqual(len(state.with_suffix(".sent").read_text().splitlines()), 3)
+
+    async def test_claude_channel_round_trip_claims_one_exact_live_conversation(self):
+        await self.pair()
+        thread_id = str(uuid.uuid4())
+        workspace = self.temp.name
+        connect = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "swarm_client.cli", "--home", str(self.home),
+            "connect", "--backend", self.origin, "--project", "swarm", "--workspace", workspace, "--mode", "swarm",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.environment, "CLAUDE_CODE_SESSION_ID": thread_id})
+        output, error = await connect.communicate()
+        self.assertFalse(error, error.decode())
+        attachment = json.loads(output)
+        self.assertEqual(connect.returncode, 1, attachment)
+        self.assertEqual(attachment["status"], "registered")
+        self.assertEqual(attachment["delivery"]["state"], "verify_channel")
+        session_id = attachment["session"]["registration"]["sessionId"]
+        self.assertFalse(attachment["mcp"]["ready"])
+        self.assertFalse(attachment["session"]["registration"]["control"])
+        command = shlex.split(attachment["mcp"]["resume_command"])
+        config = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["swarm"]
+        guard = config["env"]["SWARM_CLAUDE_HOOK_ID"]
+        await self.eventually(lambda data: data["backends"][0]["sessions"][0]["state"] == "registered")
+        status, _ = await self.submit_harness_prompt(session_id, "before proof", sender="another-user")
+        self.assertEqual(status, 400)
+
+        def hook(event, native_id=thread_id):
+            session_hook(self.home, guard, {"hook_event_name": event, "session_id": native_id, "cwd": workspace})
+        hook("SessionStart")
+        process = await asyncio.create_subprocess_exec(
+            config["command"], *config["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env={**self.environment, **config["env"], "CLAUDE_CODE_SESSION_ID": thread_id})
+        self.addAsyncCleanup(self.close_mcp_process, process)
+
+        async def send(payload):
+            process.stdin.write((json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode())
+            await process.stdin.drain()
+
+        async def receive(predicate):
+            async with asyncio.timeout(8):
+                while line := await process.stdout.readline():
+                    message = json.loads(line)
+                    if predicate(message):
+                        return message
+                self.fail("Claude MCP stream closed")
+
+        async def tool(serial, name, arguments=None):
+            await send({"id": serial, "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments or {}}})
+            return (await receive(lambda msg: msg.get("id") == serial))["result"]
+
+        await send({"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26",
+                    "capabilities": {}, "clientInfo": {"name": "claude-fixture", "version": "1"}}})
+        initialized = await receive(lambda msg: msg.get("id") == 0)
+        self.assertIn("claude/channel", initialized["result"]["capabilities"]["experimental"])
+        await send({"method": "notifications/initialized"})
+        status = await tool(1, "swarm_status")
+        self.assertEqual(json.loads(status["content"][0]["text"])["session"]["sessionId"], session_id)
+        probe = await receive(lambda msg: msg.get("method") == "notifications/claude/channel")
+        wrong = await tool(2, "swarm_channel_reply", {"request_id": str(uuid.uuid4()), "output": ""})
+        self.assertTrue(wrong["isError"])
+        reply = await tool(3, "swarm_channel_reply",
+                           {"request_id": probe["params"]["meta"]["request_id"], "output": ""})
+        self.assertFalse(reply["isError"])
+        _, queued = await self.submit_harness_prompt(session_id, "Claude prompt", sender="another-user")
+        self.assertEqual(queued["status"], "queued")
+        notification = await receive(lambda msg: msg.get("method") == "notifications/claude/channel")
+        self.assertEqual(notification["params"]["meta"]["request_id"], queued["requestId"])
+        answer = {"request_id": queued["requestId"], "output": "Claude final text"}
+        self.assertFalse((await tool(4, "swarm_channel_reply", answer))["isError"])
+        self.assertTrue((await tool(5, "swarm_channel_reply", answer))["isError"])
+        self.assertIn("Claude final text", (await self.terminal_event(queued["requestId"]))["output"])
+
+        # A retained MCP process has the old env ID after /clear. The hook
+        # records the new actual identity, so that process loses old access.
+        hook("SessionEnd")
+        hook("SessionStart", str(uuid.uuid4()))
+        stale = await tool(6, "swarm_status")
+        self.assertTrue(stale["isError"])
+        self.assertIn("claude_live_session_identity_unavailable", stale["content"][0]["text"])
+
+    async def close_mcp_process(self, process):
+        process.stdin.close()
+        await asyncio.wait_for(process.wait(), 5)
+        self.assertNotIn("Traceback", (await process.stderr.read()).decode())
 
     async def test_workspace_mcp_crud_uses_the_attached_project_without_discord(self):
         from mcp import ClientSession, StdioServerParameters
@@ -614,7 +772,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async def cli(*arguments):
             process = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "swarm_client.cli", "--home", str(self.home), *arguments,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.environment)
             output, error = await process.communicate()
             self.assertEqual(process.returncode, 0, error.decode() + output.decode())
             return json.loads(output)
@@ -685,7 +843,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         process = await asyncio.create_subprocess_exec(sys.executable, "-m", "swarm_client.cli",
             "--home", str(self.home), "connect", "--backend", self.origin, "--workspace", self.temp.name,
             "--project", "swarm", "--harness", "codex", "--harness-session-id", str(uuid.uuid4()),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.environment)
         output, error = await process.communicate()
         self.assertFalse(error, error.decode())
         self.assertEqual(process.returncode, 1)

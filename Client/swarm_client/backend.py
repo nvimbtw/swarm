@@ -6,7 +6,7 @@ import uuid
 
 import aiohttp
 
-from .codex_rpc import CodexError
+from .harness import HarnessError
 from .protocol import MAX_MESSAGE_BYTES, MAX_OUTPUT_CHARS, MAX_PROMPT_CHARS, delivery_failure, encode_message
 
 
@@ -117,7 +117,7 @@ class BackendLink:
                 payload = message["payload"]
                 request_id = str(uuid.UUID(payload["requestId"]))
                 if request_id != message["id"]:
-                    raise CodexError("invalid_request")
+                    raise HarnessError("invalid_request")
                 cached = self.handled.get(request_id)
                 if cached is not None:
                     await self.reply_agent(ws, message, await asyncio.shield(cached))
@@ -126,8 +126,8 @@ class BackendLink:
                 self.handled[request_id] = response_future
                 self.evict_old_replies(request_id)
                 response = await self.execute_agent_request(ws, message, acknowledged)
-            except (CodexError, ValueError, KeyError, TypeError) as error:
-                code = str(error) if isinstance(error, CodexError) else "invalid_request"
+            except (HarnessError, ValueError, KeyError, TypeError) as error:
+                code = str(error) if isinstance(error, HarnessError) else "invalid_request"
                 response = delivery_failure(code)
             except (OSError, TimeoutError):
                 response = delivery_failure("delivery_unknown")
@@ -165,16 +165,16 @@ class BackendLink:
         session = self.sessions.get(payload["sessionId"])
         is_current = lambda: self.can_deliver(ws, session, payload)
         if not is_current():
-            raise CodexError("session_unavailable_or_not_allowed")
-        adapter = self.service.adapters.get(session.get("codex_socket"))
+            raise HarnessError("session_unavailable_or_not_allowed")
+        adapter = self.service.adapters.get(session.get("adapter_key", session.get("codex_socket")))
         if adapter is None:
-            raise CodexError("codex_unavailable")
+            raise HarnessError("harness_unavailable")
         if message["type"] == "agent.describe":
             return {"status": "available", **await adapter.describe(session)}
         prompt = payload.get("prompt")
         if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS
                 or payload.get("delivery") not in {"queue", "inject"}):
-            raise CodexError("invalid_request")
+            raise HarnessError("invalid_request")
 
         async def emit(update):
             await acknowledged.wait()

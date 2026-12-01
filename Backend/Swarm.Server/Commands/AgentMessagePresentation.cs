@@ -85,6 +85,11 @@ public static class AgentMessagePresentation
                 "Codex accepted the queued prompt, but Swarm could not identify its turn. Check the local conversation before resending it.",
             "delivery_unknown" or "codex_connection_lost" =>
                 "The connection was lost before confirmation. Check the local conversation before resending this prompt.",
+            "unsupported_delivery_use_queue" => "This harness supports Queue delivery.",
+            "unsupported_model_or_reasoning" => "The selected session does not support these model or reasoning options.",
+            "t3_waiting_for_local_input" => "T3 Code is waiting for local input. Open the thread to continue.",
+            "claude_reply_unknown_check_local_session" =>
+                "Swarm received no final reply from Claude Code. Check the local conversation before resending.",
             _ => update.Error
         });
         return content;

@@ -13,8 +13,9 @@ TOOLS = {"swarm_status", "discord_get_channel", "discord_read_messages", "discor
          "discord_react_to_message", "discord_list_emojis"} | WORKSPACE_TOOLS
 
 
-def server_command(home):
-    return [sys.executable, "-m", "swarm_client.cli", "--home", str(Path(home).resolve()), "mcp", "--auto"]
+def server_command(home, harness="codex"):
+    command = [sys.executable, "-m", "swarm_client.cli", "--home", str(Path(home).resolve()), "mcp"]
+    return command + (["--auto"] if harness == "codex" else ["--auto-harness", harness])
 
 
 def registration_command(home):

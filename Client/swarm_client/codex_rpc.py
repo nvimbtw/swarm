@@ -9,10 +9,11 @@ import uuid
 import aiohttp
 
 from . import __version__
+from .harness import HarnessError
 from .protocol import MAX_OUTPUT_CHARS, MAX_SESSIONS
 
 
-class CodexError(RuntimeError):
+class CodexError(HarnessError):
     def __init__(self, code, *, rpc_message=""):
         super().__init__(code)
         self.rpc_message = rpc_message

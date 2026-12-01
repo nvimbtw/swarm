@@ -36,7 +36,7 @@ public abstract class AgentOptionsAutocomplete(AgentRouter agents) : IAutocomple
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             var data = await agents.DescribeAsync(context.User.Id.ToString(), sessionId, timeout.Token);
-            if (!data.TryGetProperty("models", out _)) return [];
+            if (!data.TryGetProperty("status", out var status) || status.GetString() != "available") return [];
             return Options(data, options).Where(x => x.Contains(option.Value ?? "", StringComparison.OrdinalIgnoreCase))
                 .Where(x => x.Length is > 0 and <= 100).Distinct().Take(25)
                 .Select(x => new ApplicationCommandOptionChoiceProperties(x, x)).ToArray();
@@ -49,7 +49,9 @@ public sealed class AgentModelAutocomplete(AgentRouter agents) : AgentOptionsAut
 {
     protected override IEnumerable<string> Options(JsonElement data,
         IReadOnlyList<ApplicationCommandInteractionDataOption> options) =>
-        data.GetProperty("models").EnumerateArray().Select(m => m.GetProperty("id").GetString()!);
+        data.TryGetProperty("models", out var models)
+            ? models.EnumerateArray().Select(m => m.GetProperty("id").GetString()!)
+            : [];
 }
 
 public sealed class AgentReasoningAutocomplete(AgentRouter agents) : AgentOptionsAutocomplete(agents)
@@ -57,9 +59,20 @@ public sealed class AgentReasoningAutocomplete(AgentRouter agents) : AgentOption
     protected override IEnumerable<string> Options(JsonElement data,
         IReadOnlyList<ApplicationCommandInteractionDataOption> options)
     {
+        if (!data.TryGetProperty("models", out var models) || models.GetArrayLength() == 0) return [];
         var model = options.FirstOrDefault(x => x.Name == "model")?.Value ?? data.GetProperty("model").GetString();
-        return data.GetProperty("models").EnumerateArray()
+        return models.EnumerateArray()
             .Where(m => m.GetProperty("id").GetString() == model)
             .SelectMany(m => m.GetProperty("reasoning").EnumerateArray()).Select(r => r.GetString()!);
     }
+}
+
+
+public sealed class AgentDeliveryAutocomplete(AgentRouter agents) : AgentOptionsAutocomplete(agents)
+{
+    protected override IEnumerable<string> Options(JsonElement data,
+        IReadOnlyList<ApplicationCommandInteractionDataOption> options) =>
+        data.TryGetProperty("deliveryModes", out var modes)
+            ? modes.EnumerateArray().Select(mode => mode.GetString()!)
+            : ["queue", "inject"]; // Compatibility with older Codex connectors.
 }
