@@ -1,6 +1,6 @@
 # Connector protocol and delivery
 
-The backend owns Discord identity, authorization, and result destinations. The local connector owns workspace paths, native thread IDs, and Codex control. One outbound `/ws/sessions` WebSocket per authenticated backend origin carries all registration, request, and result messages for that installation. Codex control uses a separate local Unix WebSocket; it never connects to the backend itself.
+The backend owns Discord identity, authorization, and result destinations. The local connector owns workspace paths, native conversation IDs, and harness control. One outbound `/ws/sessions` WebSocket per authenticated backend origin carries all registration, request, and result messages for that installation. Codex control uses a separate local Unix WebSocket; it never connects to the backend itself.
 
 ## Code map
 
@@ -10,6 +10,9 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `service.py` | Private Unix RPC server, pairing, attachments, backend/adapter lifetime. |
 | `backend.py` | Shared authenticated socket, reconnect, correlation, deduplication, local delivery checks. |
 | `protocol.py` | Wire limits, result encoding, delivery failure classification. |
+| `harness.py` | Adapter contract and shared Discord prompt context. |
+| `claude.py`, `claude_mcp.py` | Claude Code Channels, session identity hooks, and correlated replies. |
+| `t3.py` | Local T3 CLI attachment, queued send, and correlated completion. |
 | `codex_rpc.py` | Codex WebSocket handshake, RPC replies, bounded turn-result observation. |
 | `codex.py` | Model validation, one queue worker per native thread, atomic queue start, steering. |
 | `mcp.py` | Stdio tools bound by per-call native thread metadata or explicit startup binding; forwards calls via private connector RPC. |
@@ -51,11 +54,13 @@ A registration's identity comes from its bearer credential. Session ID collision
 
 ## Agent-controlled Discord chat
 
-Chat RPC travels in the connector-to-backend direction over the **existing session WebSocket**, with normal envelope ID correlation. There is no second backend HTTP/MCP listener, token in the harness, or per-tool backend connection. The stdio MCP process calls the existing user-only Unix connector socket. In automatic mode, each call carries the native `threadId` from Codex MCP request metadata. The connector resolves exactly one matching registered native attachment across its backends; it rejects absent or ambiguous identity. No process environment or workspace fallback is used in this mode. Manual startup configuration can instead bind one Swarm session or one unambiguous native-thread/workspace attachment. Tool arguments cannot select a different session. Processes running as the same OS user remain inside the connector's local trust boundary.
+Chat RPC travels in the connector-to-backend direction over the **existing session WebSocket**, with normal envelope ID correlation. There is no second backend HTTP/MCP listener, token in the harness, or per-tool backend connection. The stdio MCP process calls the existing user-only Unix connector socket. Codex automatic calls carry `threadId` from per-call MCP metadata. T3 uses the ID supplied to its thread’s stdio MCP process. Claude uses the session ID supplied to stdio and checks it against the current session ID and workspace written by its lifecycle hooks. The connector resolves exactly one matching registered native attachment across its backends; it rejects absent or ambiguous identity. Every automatic binding requires an exact harness identity. Manual startup configuration can instead bind one Swarm session or one unambiguous native-thread/workspace attachment. Tool arguments cannot select a different session. Processes running as the same OS user remain inside the connector's local trust boundary.
 
 Native `connect` installs the generic `swarm mcp --auto` stdio configuration with the selected daemon's `config/value/write`, then uses `config/mcpServer/reload` to refresh loaded threads. The shared registration contains the connector home and Python entry point, not a pinned conversation, backend credential, or project. Reconnecting preserves other servers and avoids redundant configuration writes. An unrelated `swarm` entry is never overwritten. Configuration and verification run outside the backend registration lock, so the MCP callback can query the local service during setup. Setup is serialized per daemon adapter and bounded to 25 seconds; local connect RPC permits 60 seconds for attachment, registration, and setup.
 
-MCP readiness requires the selected thread's inventory to advertise the four status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
+Native Codex MCP readiness requires the selected thread's inventory to advertise the four status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
+
+T3 exposes a stdio spec for host or project settings. Claude exposes a launch-scoped resume command with Channels enabled and identity lifecycle hooks. In both paths the installed server's `swarm_status` call must reach the exact registered attachment before Swarm reports MCP ready. Claude must also complete a live Channels round trip before the backend advertises Discord control.
 
 The backend requires the session to belong to this authenticated connection; control capability is not required for MCP. The session's paired Discord owner determines guild access, regardless of Solo/Swarm mode. NetCord evaluates roles and channel overwrites, including thread parent permissions; private threads also require membership or thread-management rights. The Discord REST API enforces the bot's own access. Chat access is not scoped by project label or by the user who most recently sent `/agent`.
 
@@ -101,7 +106,7 @@ The backend sends `agent.submit` or `agent.describe` through the selected sessio
 
 For submissions the connector includes the originating channel/thread, Swarm session, and prompt receipt message IDs in the native harness prompt, so the agent can address and reply to the original request through chat tools.
 
-`agent.describe` uses the same addressing fields and returns options without submitting input. The connector replies with `agent.reply`, the original envelope ID, and `payload.requestId`/`sessionId`:
+`agent.describe` uses the same addressing fields and returns options without submitting input. Its optional `deliveryModes` lists the supported modes. Older Codex connectors omit it and imply Queue and Inject. The `models` catalog is empty for Claude Code and T3 Code, which accept only queue requests using their current settings. The connector replies with `agent.reply`, the original envelope ID, and `payload.requestId`/`sessionId`:
 
 | Reply status | Meaning |
 | --- | --- |
@@ -109,7 +114,7 @@ For submissions the connector includes the originating channel/thread, Swarm ses
 | `queued` | Accepted into the connector's in-memory FIFO. |
 | `injected` | Codex accepted steering for the expected active `turnId`. |
 | `failed` | Rejected before confirmed delivery; `error` identifies the cause. |
-| `unknown` | Acceptance is ambiguous. Check local Codex before resending. |
+| `unknown` | Acceptance is ambiguous. Check the local conversation before resending. |
 
 Subsequent `agent.event` envelopes have fresh envelope IDs but retain the original payload `requestId` and `sessionId`. Their status is `started`, `completed`, `failed`, `interrupted`, or `unknown`, with optional `turnId`, `output`, and `error`. The connector sends the acknowledgment before releasing event publication, including when Codex completes before its RPC reply arrives.
 
@@ -124,6 +129,15 @@ For queued requests, one worker per native thread waits for idle and an empty na
 Injection uses `turn/steer` with `expectedTurnId`, fails if no turn is active, and rejects model/reasoning overrides. Result observation excludes agent messages completed before injection. Multiple injected requests may observe the same turn's result.
 
 Before native acceptance, the connector owns the queued request and cancels it when the originating connection or attachment is no longer current. After native acceptance, Codex owns execution. Closing the connector cancels its workers/observers, not an active Codex turn. Native queue entries can survive. Prompt and result replay is deliberately absent because a lost acknowledgment does not prove non-delivery.
+
+## Claude Code delivery ownership
+
+Claude Channels wake the existing interactive process through the stdio MCP extension. The private connector grants one MCP receiver a lease per live session. A one-time probe and its exact reply enable control. Each claimed prompt leaves the connector queue once and includes the backend's request ID. The reply tool accepts only the active request from the claiming receiver. Swarm relays that tool's explicit final output. No transcript parsing, parallel session resume or permission relay is involved. Receiver loss or a one-hour reply timeout after claim produces an unknown result. Work still in the connector queue can fail without reaching the conversation. The same Swarm attachment can verify a new receiver after its lease expires.
+
+## T3 Code delivery ownership
+
+The adapter identifies a T3 thread by exact ID and checks its worktree path or project membership. The local CLI handles authentication and queues input with `thread send --wait --json`, with the prompt on stdin. The CLI observes the run it submitted and returns its correlated reply. Swarm bounds both the CLI response and relayed output. If T3 returns early while waiting for input, or the CLI reply is lost, the connector reports an unknown result. It never submits the prompt again. Local T3 approvals and questions stay with the thread.
+
 
 ## Bounds and failure handling
 
@@ -141,6 +155,6 @@ Before native acceptance, the connector owns the queued request and cancels it w
 | Connector duplicate cache | Up to 500 recent acknowledgments plus in-flight entries, per live backend connection. |
 | Discord publication queue | 256 events; bounded backpressure. |
 
-Socket sends are serialized. Harness operations run in independent tasks so waiting on Codex does not block registration or heartbeat replies. The duplicate cache shares an in-flight acknowledgment instead of submitting the same request twice; it is not durable idempotency across reconnects. Transport reconnect uses jittered exponential backoff and restores only live registrations.
+Socket sends are serialized. Harness operations run in independent tasks so waiting on a harness does not block registration or heartbeat replies. The duplicate cache shares an in-flight acknowledgment instead of submitting the same request twice; it is not durable idempotency across reconnects. Transport reconnect uses jittered exponential backoff and restores only live registrations.
 
-Only agent message text is collected. Explicit `commentary` phase messages are excluded from automatic relay; final answers and legacy messages without phase metadata retain relay behavior. Reasoning, tool arguments, transcript history, and approval payloads are not published. Discord mentions are disabled; local approval handling remains the responsibility of the Codex UI. Agents can explicitly post shared questions through MCP, then read replies or receive a further `/agent` instruction.
+The connector relays agent result text. Codex `commentary` phase messages are excluded from automatic relay; final answers and legacy messages without phase metadata retain relay behavior. Reasoning, tool arguments, transcript history, and approval payloads are not published. Discord mentions are disabled; approvals stay in the local harness. Agents can explicitly post shared questions through MCP, then read replies or receive a further `/agent` instruction.

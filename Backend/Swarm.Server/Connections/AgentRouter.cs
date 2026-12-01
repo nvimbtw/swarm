@@ -33,7 +33,7 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
             request.Acknowledgment.TrySetException(new AgentRequestException("connection_lost_delivery_unknown"));
             if (request.Persistent) await data.RecordRequestUpdateAsync(requestId, "unknown", error: "Connection lost; delivery state is unknown.");
             await sink.PublishAsync(request.Destination, new AgentEvent(requestId, request.SessionId, "unknown",
-                Error: "Connection lost. Check local Codex before resending; accepted work is not replayed."));
+                Error: "Connection lost. Check the local conversation before resending; accepted work is not replayed."));
         }
     }
 
@@ -108,7 +108,7 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         {
             if (persisted) await data.RecordRequestUpdateAsync(requestId, "unknown", error: "Delivery confirmation timed out.");
             _pendingRequests.TryRemove(requestId, out _);
-            throw new AgentRequestException("delivery_unknown_check_local_codex");
+            throw new AgentRequestException("delivery_unknown_check_local_conversation");
         }
         catch (System.Net.WebSockets.WebSocketException)
         {

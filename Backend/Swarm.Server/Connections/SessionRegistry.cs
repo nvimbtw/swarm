@@ -50,7 +50,7 @@ public sealed class SessionRegistry(SessionRepository data)
     }
 
     public static bool CanUse(RegisteredSession session, string userId) =>
-        session.Control && session.Harness == "codex" &&
+        session.Control && session.Harness is ("codex" or "claude" or "t3") &&
         (session.Identity.OwnerId == userId || session.Mode == "swarm");
 
     public RegisteredSession? FindAvailable(string userId, Guid sessionId)
