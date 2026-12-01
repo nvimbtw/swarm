@@ -205,6 +205,12 @@ Check(discord.Sent.Single().Attribution.SessionId == controlled.SessionId &&
     discord.Sent.Single().Attribution.OwnerId == identity.OwnerId && discord.Sent.Single().Content == "shared update",
     "Chat attribution comes from the server's session and is separate from the message body");
 Check(discord.Sent.Single().ReplyTo == "42" && discord.Sent.Single().ChannelId == "456", "Thread reply retains destination and reference");
+bool foreignReactionRejected = false;
+try { await chat.ExecuteAsync(connectionB, "discord.react", new(controlled.SessionId, "456", MessageId: "5"), default); }
+catch (ChatException error) { foreignReactionRejected = error.Message == "session_unavailable_or_not_allowed"; }
+Check(foreignReactionRejected, "Reactions reject another connection's session");
+var reacted = await chat.ExecuteAsync(connectionA, "discord.react", new(controlled.SessionId, "456", MessageId: "5"), default);
+Check(reacted is ChatReacted { ChannelId: "456", MessageId: "5", Emoji: "👍" }, "Reactions default to thumbs up");
 Console.WriteLine("Pairing and session ownership checks passed.");
 await DiscordChatClientChecks.RunAsync();
 await WorkspaceChecks.RunAsync();
