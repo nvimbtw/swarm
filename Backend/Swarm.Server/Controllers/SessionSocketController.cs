@@ -83,6 +83,7 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
                         case "discord.read":
                         case "discord.send":
                         case "discord.react":
+                        case "discord.emojis":
                             chatRequests.RemoveAll(task => task.IsCompletedSuccessfully);
                             if (chatRequests.Count >= 16)
                             {

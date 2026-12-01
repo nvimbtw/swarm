@@ -128,4 +128,24 @@ public sealed class DiscordChatClient(RestClient rest) : IDiscordChat
         }
         return new(channel.Id, reaction.MessageId.ToString(), reaction.Emoji);
     }
+
+    public async Task<ChatEmojiPage> ListEmojisAsync(ChatChannel channel, string? query, int limit, ulong? after,
+        CancellationToken ct)
+    {
+        var catalog = await rest.GetGuildEmojisAsync(ulong.Parse(channel.GuildId), cancellationToken: ct);
+        var matches = catalog
+            .Where(e => e.Available != false && e.Id > (after ?? 0) && e.Name is { } name &&
+                        (query is null || name.Contains(query, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(e => e.Id)
+            .Take(limit + 1)
+            .Select(e =>
+            {
+                string reaction = $"{e.Name}:{e.Id}";
+                return new ChatGuildEmoji(e.Id.ToString(), e.Name!, e.Animated, e.AllowedRoles is { Count: > 0 },
+                    reaction, e.ToString());
+            }).ToArray();
+        return matches.Length > limit
+            ? new(channel.GuildId, matches[..limit], matches[limit - 1].Id)
+            : new(channel.GuildId, matches, null);
+    }
 }

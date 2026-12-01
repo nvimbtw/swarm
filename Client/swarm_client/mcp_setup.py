@@ -10,7 +10,7 @@ from .workspace_tools import WORKSPACE_TOOLS
 
 SERVER_NAME = "swarm"
 TOOLS = {"swarm_status", "discord_get_channel", "discord_read_messages", "discord_send_message",
-         "discord_react_to_message"} | WORKSPACE_TOOLS
+         "discord_react_to_message", "discord_list_emojis"} | WORKSPACE_TOOLS
 
 
 def server_command(home):

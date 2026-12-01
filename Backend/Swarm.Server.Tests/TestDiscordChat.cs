@@ -41,6 +41,15 @@ sealed class TestDiscordChat : IDiscordChat
         reactions.TryAdd(result, 0);
         return Task.FromResult(result);
     }
+
+    public Task<ChatEmojiPage> ListEmojisAsync(ChatChannel channel, string? query, int limit, ulong? after,
+        CancellationToken ct)
+    {
+        ChatGuildEmoji wave = new("123456789", "wave", true, false, "wave:123456789", "<a:wave:123456789>");
+        ChatGuildEmoji[] emojis = (after ?? 0) < 123456789 &&
+            (query is null || wave.Name.Contains(query, StringComparison.OrdinalIgnoreCase)) ? [wave] : [];
+        return Task.FromResult(new ChatEmojiPage(channel.GuildId, emojis, null));
+    }
 }
 
 sealed record SentChat(string ChannelId, string Content, string? ReplyTo, AgentAttribution Attribution);

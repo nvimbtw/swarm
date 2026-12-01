@@ -42,6 +42,14 @@ static class DiscordChatClientChecks
             { new("👍", 2, true), new("wave:123456789", 3, false) }),
             "History must expose Unicode and custom reaction counts and bot participation");
         await CheckReactionsAsync(client, handler);
+        var catalog = await client.ListEmojisAsync(thread, "SHIP", 1, null, default);
+        Assert(catalog.GuildId == "1" && catalog.NextAfterEmojiId == "10" &&
+            catalog.Emojis.Single() == new ChatGuildEmoji("10", "shipit", false, false, "shipit:10", "<:shipit:10>"),
+            "Guild emoji lookup returns matching static emoji and a cursor");
+        var next = await client.ListEmojisAsync(thread, "ship", 1, 10, default);
+        Assert(next.NextAfterEmojiId is null && next.Emojis.Single() ==
+            new ChatGuildEmoji("20", "spaceship", true, true, "spaceship:20", "<a:spaceship:20>"),
+            "Guild emoji lookup includes animated syntax and role restrictions, and skips unavailable emoji");
         var output = new string('a', 1799) + "🌍" + new string('b', 2000);
         var parts = AgentMessagePresentation.Split(output);
         Assert(string.Concat(parts) == output && parts.All(p => p.Length <= 1800 && !char.IsHighSurrogate(p[^1])),
@@ -217,6 +225,12 @@ static class DiscordChatClientChecks
             }
             else if (path.EndsWith("/channels/456/messages")) body = new[] { Message("5"), Message("4"), Message("3") };
             else if (path.EndsWith("/channels/456/messages/5")) body = Message("5");
+            else if (path.EndsWith("/guilds/1/emojis")) body = new[] {
+                new { id = "20", name = "spaceship", animated = true, available = true, roles = new[] { "42" } },
+                new { id = "5", name = "unrelated", animated = false, available = true, roles = Array.Empty<string>() },
+                new { id = "10", name = "shipit", animated = false, available = true, roles = Array.Empty<string>() },
+                new { id = "30", name = "ship_disabled", animated = false, available = false, roles = Array.Empty<string>() }
+            };
             else if (path.EndsWith("/channels/456/thread-members/42"))
                 return new(HttpStatusCode.NotFound) { Content = new StringContent("{\"code\":10007,\"message\":\"Unknown Member\"}") };
             else if (path.EndsWith("/channels/123"))

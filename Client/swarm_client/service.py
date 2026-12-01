@@ -148,6 +148,8 @@ class Connector:
             fields = {"channelId", "content", "replyToMessageId", "limit", "beforeMessageId"}
         elif kind == "discord.react":
             fields = {"channelId", "messageId", "emoji"}
+        elif kind == "discord.emojis":
+            fields = {"channelId", "query", "limit", "afterEmojiId"}
         else:
             raise BackendError("invalid_tool_operation")
         payload = {key: request[key] for key in fields if key in request}

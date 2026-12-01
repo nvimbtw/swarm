@@ -448,7 +448,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
                 react = "discord_react_to_message"
                 self.assertEqual(set(tools), {"swarm_status", "discord_get_channel", "discord_read_messages",
-                    "discord_send_message", react} | WORKSPACE_TOOLS)
+                    "discord_send_message", "discord_list_emojis", react} | WORKSPACE_TOOLS)
                 self.assertTrue(tools[react].annotations.idempotentHint)
 
                 async def tool(name, **arguments):
@@ -472,14 +472,19 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 sent = await tool("discord_send_message", channel_id="456", content="Tests passed 🌍",
                     reply_to_message_id="5")
                 self.assertEqual(sent["url"], "https://discord.com/channels/1/456/900")
-                await tool("discord_send_message", channel_id="123", content="General update")
+                catalog = await tool("discord_list_emojis", channel_id="456", query="WAV")
+                emoji = catalog["emojis"][0]
+                self.assertEqual(catalog["guildId"], "1")
+                self.assertEqual(emoji["name"], "wave")
+                self.assertEqual(emoji["messageText"], "<a:wave:123456789>")
+                await tool("discord_send_message", channel_id="123", content=emoji["messageText"])
                 target = {"channel_id": "456", "message_id": "5"}
                 default_reaction = await tool(react, **target)
                 self.assertEqual(default_reaction,
                     {"status": "ok", "channelId": "456", "messageId": "5", "emoji": "👍"})
                 self.assertEqual(await tool(react, emoji="👍", **target), default_reaction)
                 self.assertEqual((await tool(react, emoji="👩🏽‍💻", **target))["emoji"], "👩🏽‍💻")
-                self.assertEqual((await tool(react, emoji="<a:wave:123456789>", **target))["emoji"], "wave:123456789")
+                self.assertEqual((await tool(react, emoji=emoji["reactionEmoji"], **target))["emoji"], "wave:123456789")
                 updated = await tool("discord_read_messages", channel_id="456", limit=1)
                 self.assertCountEqual(updated["messages"][0]["reactions"],
                     [{"emoji": emoji, "count": 1, "botReacted": True}
@@ -495,6 +500,9 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 denied = await mcp.call_tool("discord_read_messages", {"channel_id": "789"})
                 self.assertTrue(denied.isError)
                 self.assertIn("discord_access_denied", denied.content[0].text)
+                denied_catalog = await mcp.call_tool("discord_list_emojis", {"channel_id": "789"})
+                self.assertTrue(denied_catalog.isError)
+                self.assertIn("discord_access_denied", denied_catalog.content[0].text)
                 invalid = await mcp.call_tool("discord_send_message", {"channel_id": "123", "content": "x" * 1801})
                 self.assertTrue(invalid.isError)
                 await self.call("disconnect", session_id=session_id)
@@ -509,6 +517,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent_messages[0]["attribution"]["agentName"], "chat-agent")
         self.assertEqual(sent_messages[0]["attribution"]["ownerId"], "discord-test-owner")
         self.assertEqual(sent_messages[0]["content"], "Tests passed 🌍")
+        self.assertEqual(sent_messages[1]["content"], "<a:wave:123456789>")
         async with self.http.get(self.origin + "/diagnostics") as response:
             connections = (await response.json())["activeConnections"]
         self.assertEqual([c["id"] for c in connections], [original_connection])
