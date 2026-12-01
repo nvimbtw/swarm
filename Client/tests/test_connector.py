@@ -452,9 +452,28 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 page = await reading
                 self.assertEqual([m["id"] for m in page["messages"]], ["4", "5"])
                 self.assertIn("🌍", page["messages"][0]["content"])
+                self.assertEqual(page["messages"][1]["replyToMessageId"], "4")
+                self.assertEqual(page["messages"][1]["footer"], "Agent: test sender")
+                self.assertEqual(page["nextAfterMessageId"], "5")
                 older = await tool("discord_read_messages", channel_id="456", limit=2,
                     before_message_id=page["nextBeforeMessageId"])
                 self.assertEqual([m["id"] for m in older["messages"]], ["2", "3"])
+                newer = await tool("discord_read_messages", channel_id="456", limit=1,
+                    after_message_id=older["nextAfterMessageId"])
+                self.assertEqual([m["id"] for m in newer["messages"]], ["4"])
+                replies = await tool("discord_read_messages", channel_id="456", after_message_id="4")
+                self.assertEqual([m["id"] for m in replies["messages"]], ["5"])
+                caught_up = await tool("discord_read_messages", channel_id="456", after_message_id="5")
+                self.assertEqual(caught_up["messages"], [])
+                self.assertEqual(caught_up["nextAfterMessageId"], "5")
+                for arguments, reason in [
+                    ({"before_message_id": "4", "after_message_id": "3"}, "mutually exclusive"),
+                    ({"after_message_id": "0"}, "validation error"),
+                    ({"after_message_id": "18446744073709551616"}, "invalid_discord_id"),
+                ]:
+                    invalid_cursor = await mcp.call_tool("discord_read_messages", {"channel_id": "456", **arguments})
+                    self.assertTrue(invalid_cursor.isError)
+                    self.assertIn(reason, invalid_cursor.content[0].text)
                 sent = await tool("discord_send_message", channel_id="456", content="Tests passed 🌍",
                     reply_to_message_id="5")
                 self.assertEqual(sent["url"], "https://discord.com/channels/1/456/900")
@@ -478,6 +497,71 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.http.get(self.origin + "/diagnostics") as response:
             connections = (await response.json())["activeConnections"]
         self.assertEqual([c["id"] for c in connections], [original_connection])
+
+    async def test_stdio_mcp_images_are_opt_in_and_bounded(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from mcp.types import ImageContent
+
+        await self.pair()
+        connected = await self.call("connect", name="vision-agent", project="swarm", harness="codex",
+            mode="solo", workspace=self.temp.name, control=False)
+        session_id = connected["session"]["registration"]["sessionId"]
+        downloads = Path(self.temp.name) / "cdn-calls"
+        fixture = ROOT / "Client/tests/fixtures/mcp_discord_cdn.py"
+        params = StdioServerParameters(command=sys.executable, args=[str(fixture), str(downloads),
+            "--home", str(self.home), "mcp", "--backend", self.origin, "--session", session_id])
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as mcp:
+                await mcp.initialize()
+                arguments = {"channel_id": "456", "limit": 2}
+                plain = await mcp.call_tool("discord_read_messages", arguments)
+                self.assertFalse(plain.isError, plain.content[0].text)
+                self.assertEqual(plain.structuredContent["imageResults"], [])
+                self.assertEqual(len(plain.content), 1)
+                self.assertFalse(downloads.exists())
+
+                with_images = await mcp.call_tool("discord_read_messages", {**arguments, "include_images": True})
+                self.assertFalse(with_images.isError, with_images.content[0].text)
+                page = with_images.structuredContent
+                self.assertEqual(json.loads(with_images.content[0].text), page)
+                self.assertEqual(page["messages"], plain.structuredContent["messages"])
+                self.assertEqual(len(with_images.content), 4)
+                for image, (mime_type, data) in zip(with_images.content[1:], [
+                    ("image/jpeg", "/9j/"), ("image/webp", "UklGRgAAAABXRUJQ"), ("image/png", "iVBORw0KGgo="),
+                ], strict=True):
+                    self.assertIsInstance(image, ImageContent)
+                    self.assertEqual((image.mimeType, image.data), (mime_type, data))
+                results = {item["name"]: item for item in page["imageResults"]}
+                self.assertEqual([(item["messageId"], item["name"], item["imageIndex"])
+                                  for item in results.values() if item["status"] == "included"], [
+                    ("5", "first.jpg", 0), ("4", "second.webp", 1), ("4", "third.png", 2),
+                ])
+                for name, status, reason in [
+                    ("large.png", "skipped", "too_large"),
+                    ("stream-large.png", "skipped", "too_large"),
+                    ("old-link.png", "unavailable", "download_failed"),
+                    ("redirect.png", "unavailable", "download_failed"),
+                    ("over-count.png", "skipped", "over_budget"),
+                    ("notes.txt", "skipped", "unsupported_type"),
+                    ("outside.png", "unavailable", "invalid_cdn_url"),
+                ]:
+                    self.assertEqual((results[name]["status"], results[name]["reason"]), (status, reason))
+                self.assertEqual(downloads.read_text().splitlines(), [
+                    "stream-large.png", "old-link.png", "redirect.png", "first.jpg", "second.webp", "third.png",
+                ])
+
+                budget = await mcp.call_tool("discord_read_messages", {
+                    "channel_id": "456", "limit": 1, "before_message_id": "4", "include_images": True,
+                })
+                self.assertFalse(budget.isError, budget.content[0].text)
+                self.assertEqual([(item["name"], item["status"], item.get("reason"))
+                                  for item in budget.structuredContent["imageResults"]], [
+                    ("full.png", "included", None), ("almost-full.png", "included", None),
+                    ("over-total.png", "skipped", "over_budget"), ("fits-remaining.gif", "included", None),
+                ])
+                self.assertEqual(len(budget.content), 4)
+                self.assertEqual(budget.content[3].mimeType, "image/gif")
 
     async def test_cli_saves_project_preferences_without_credentials(self):
         await self.pair()

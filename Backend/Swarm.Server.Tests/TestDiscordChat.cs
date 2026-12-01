@@ -12,14 +12,32 @@ sealed class TestDiscordChat : IDiscordChat
             channelId == 456 ? "123" : null, channelId == 456));
     }
 
-    public async Task<ChatPage> ReadAsync(ChatChannel channel, int limit, ulong? before, CancellationToken ct)
+    public async Task<ChatPage> ReadAsync(ChatChannel channel, int limit, ulong? before, ulong? after, CancellationToken ct)
     {
         await Task.Delay(150, ct); // Exercise multiplexing while Discord is slower than the socket.
         var messages = Enumerable.Range(1, 5).Select(i => new ChatMessage(i.ToString(), "99", "Person", false,
-            $"Message {i} 🌍", DateTimeOffset.UtcNow, null, Array.Empty<ChatAttachment>()))
-            .Where(m => before is null || ulong.Parse(m.Id) < before).TakeLast(limit).ToArray();
-        return new(channel, messages, messages.Length != 0 && messages[0].Id != "1" ? messages[0].Id : null);
+            $"Message {i} 🌍", DateTimeOffset.UnixEpoch.AddSeconds(i), i > 1 ? (i - 1).ToString() : null,
+            channel.Id == "456" ? Attachments(i) : [], "Agent: test sender"))
+            .Where(m => before is null || ulong.Parse(m.Id) < before)
+            .Where(m => after is null || ulong.Parse(m.Id) > after);
+        var page = (after is null ? messages.TakeLast(limit) : messages.Take(limit)).ToArray();
+        return new(channel, page, page.Length != 0 && page[0].Id != "1" ? page[0].Id : null,
+            page.LastOrDefault()?.Id ?? after?.ToString());
     }
+
+    private static ChatAttachment[] Attachments(int message) => message switch
+    {
+        5 => [Cdn("large.png", 4 * 1024 * 1024 + 1), Cdn("stream-large.png"),
+            Cdn("old-link.png"), Cdn("redirect.png"), Cdn("first.jpg", type: "image/jpeg")],
+        4 => [new("second.webp", "https://media.discordapp.net/attachments/456/11/second.webp?ex=123&hm=test%2Fsignature"),
+            Cdn("third.png"), Cdn("over-count.png"), Cdn("notes.txt", type: "text/plain"),
+            new("outside.png", "https://cdn.discordapp.com.example/attachments/outside.png", "image/png")],
+        3 => [Cdn("full.png"), Cdn("almost-full.png"), Cdn("over-total.png"), Cdn("fits-remaining.gif", type: "image/gif")],
+        _ => []
+    };
+
+    private static ChatAttachment Cdn(string name, int? size = null, string type = "image/png") =>
+        new(name, $"https://cdn.discordapp.com/attachments/456/11/{name}?ex=123&hm=test%2Fsignature", type, size);
 
     public Task<ChatSent> SendAsync(ChatChannel channel, string content, ulong? replyTo,
         AgentAttribution attribution, CancellationToken ct)
