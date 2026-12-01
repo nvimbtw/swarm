@@ -146,6 +146,8 @@ class Connector:
             fields = WORKSPACE_FIELDS
         elif kind in {"discord.channel", "discord.read", "discord.send"}:
             fields = {"channelId", "content", "replyToMessageId", "limit", "beforeMessageId"}
+        elif kind == "discord.react":
+            fields = {"channelId", "messageId", "emoji"}
         else:
             raise BackendError("invalid_tool_operation")
         payload = {key: request[key] for key in fields if key in request}

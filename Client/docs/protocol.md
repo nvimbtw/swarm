@@ -20,7 +20,7 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `AgentRouter` | Request admission, acknowledgment waiters, authenticated event routing. |
 | `AgentCommand`, `AgentAutocomplete` | Discord interaction and caller-scoped choices. |
 | `AgentDiscordPublisher` | Bounded Discord publication outside the socket receive loop. |
-| `DiscordChatService`, `DiscordChatClient` | Session/transport binding, Discord permission checks, history and posting. |
+| `DiscordChatService`, `DiscordChatClient` | Session/transport binding, Discord permission checks, history, posting and reactions. |
 
 ## Pairing and registration
 
@@ -43,6 +43,7 @@ Every subsequent envelope contains `version: 1`, `id`, `type`, and, when needed,
 | `discord.channel` | `sessionId`, `channelId` | `discord.result` with channel metadata |
 | `discord.read` | `sessionId`, `channelId`, optional `limit` (1–50), `beforeMessageId` | `discord.result` with `channel`, chronological `messages`, `nextBeforeMessageId` |
 | `discord.send` | `sessionId`, `channelId`, `content` (1–1,800 chars), optional `replyToMessageId` | `discord.result` with `channelId`, `messageId`, `url` |
+| `discord.react` | `sessionId`, `channelId`, `messageId`, optional `emoji` (defaults to 👍) | `discord.result` with `channelId`, `messageId`, `emoji` |
 | `workspace.<entity>.<action>` | Connector-bound `sessionId`, action fields described below | `workspace.result` with `item`, deletion confirmation, or `items`/`total`/`nextAfterId` |
 
 Errors use `type: error` with an `error` code. The unauthenticated `/ws` greeting demo is unrelated to this protocol.
@@ -55,7 +56,7 @@ Chat RPC travels in the connector-to-backend direction over the **existing sessi
 
 Native `connect` installs the generic `swarm mcp --auto` stdio configuration with the selected daemon's `config/value/write`, then uses `config/mcpServer/reload` to refresh loaded threads. The shared registration contains the connector home and Python entry point, not a pinned conversation, backend credential, or project. Reconnecting preserves other servers and avoids redundant configuration writes. An unrelated `swarm` entry is never overwritten. Configuration and verification run outside the backend registration lock, so the MCP callback can query the local service during setup. Setup is serialized per daemon adapter and bounded to 25 seconds; local connect RPC permits 60 seconds for attachment, registration, and setup.
 
-MCP readiness requires the selected thread's inventory to advertise the four status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
+MCP readiness requires the selected thread's inventory to advertise the five status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
 
 The backend requires the session to belong to this authenticated connection; control capability is not required for MCP. The session's paired Discord owner determines guild access, regardless of Solo/Swarm mode. NetCord evaluates roles and channel overwrites, including thread parent permissions; private threads also require membership or thread-management rights. The Discord REST API enforces the bot's own access. Chat access is not scoped by project label or by the user who most recently sent `/agent`.
 
@@ -64,6 +65,10 @@ The backend requires the session to belong to this authenticated connection; con
 MCP posts and automatic results share an embed footer format beneath the body: agent name; paired owner name and ID; harness; project; machine name and ID; session UUID; and channel/thread name and ID. Automatic results add the request UUID, status, and split-message part number. The bot needs Embed Links permission. MCP attribution is derived from the authenticated live registration; the agent cannot override it in tool arguments. The router snapshots attribution with the pending request, preserving the original identity after rename or disconnect. Discord name lookups are best-effort with ID fallbacks; no native harness IDs or workspace paths are added to the footer.
 
 Up to 16 chat operations per connection run independently of the receive loop, each with an eight-second deadline, so Discord REST does not block harness requests, acknowledgments, or registrations. The connector waits ten seconds for a correlated backend response. Lost connections/timeouts on sends return uncertain delivery and are not retried or replayed. There is no durable chat idempotency store. Read the destination before resending. Read calls are snapshots, not live subscriptions; `/agent` remains the mechanism for waking the harness.
+
+`discord.react` adds the shared bot's reaction to an existing message. Unicode sequences are preserved, including joiners, skin tones and variation selectors. Custom emoji in `<:name:id>`, `<a:name:id>`, or `name:id` form are normalized to `name:id`. The backend URL-encodes the emoji for Discord. Both the paired owner and bot need Read Message History and need Add Reactions when introducing that emoji to the message. Archived or locked threads reject the action. The REST PUT is idempotent and uses the ordinary envelope correlation ID. Reactions are never replayed, and a caller can safely repeat the same reaction if the reply is lost. Discord displays reactions on the original message under the shared bot account, without an attribution embed.
+
+Reaction failures include `invalid_emoji`, `discord_custom_emoji_unknown_or_inaccessible`, `discord_message_not_found`, `discord_owner_missing_read_message_history`, `discord_owner_missing_add_reactions`, `discord_bot_missing_reaction_permissions` (check Read Message History and Add Reactions), and `discord_thread_archived_or_locked`. History includes an optional `reactions` array with `emoji`, `count`, and `botReacted` per emoji. Custom emoji use `name:id` or the ID alone if Discord omits the name. Reaction summaries count toward the existing history page size limit.
 
 ## Project workspace operations
 

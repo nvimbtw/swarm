@@ -118,6 +118,17 @@ class SessionToolRequestTests(unittest.IsolatedAsyncioTestCase):
         link.request.assert_awaited_once_with("discord.send", {
             "channelId": "123", "content": "result", "sessionId": "one"})
 
+    async def test_reaction_fields_cannot_override_identity_or_add_a_replay_id(self):
+        link = SimpleNamespace(sessions={"one": {"state": "registered", "registration": {"sessionId": "one"}}},
+            request=AsyncMock(side_effect=BackendError("connection_lost")))
+        connector = Connector(None, None)
+        with self.assertRaisesRegex(BackendError, "^connection_lost$"):
+            await connector.session_tool(link, {"session_id": "one", "kind": "discord.react",
+                "channelId": "123", "messageId": "5", "emoji": "👩🏽‍💻",
+                "sessionId": "forged", "ownerId": "another", "requestId": "replay"})
+        link.request.assert_awaited_once_with("discord.react", {
+            "channelId": "123", "messageId": "5", "emoji": "👩🏽‍💻", "sessionId": "one"})
+
     async def test_workspace_fields_cannot_override_session_project_or_author(self):
         link = SimpleNamespace(sessions={"one": {"state": "registered", "registration": {"sessionId": "one"}}},
             request=AsyncMock(return_value={"payload": {"item": {"id": 1}}}))
@@ -417,7 +428,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.http.get(self.origin + "/test/chat-sent") as response:
             self.assertEqual(await response.json(), [])
 
-    async def test_stdio_mcp_reads_and_replies_over_the_registered_socket(self):
+    async def test_stdio_mcp_reads_replies_and_reacts_over_the_registered_socket(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
@@ -434,8 +445,11 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as mcp:
                 await mcp.initialize()
-                names = {tool.name for tool in (await mcp.list_tools()).tools}
-                self.assertEqual(names, {"swarm_status", "discord_get_channel", "discord_read_messages", "discord_send_message"} | WORKSPACE_TOOLS)
+                tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
+                react = "discord_react_to_message"
+                self.assertEqual(set(tools), {"swarm_status", "discord_get_channel", "discord_read_messages",
+                    "discord_send_message", react} | WORKSPACE_TOOLS)
+                self.assertTrue(tools[react].annotations.idempotentHint)
 
                 async def tool(name, **arguments):
                     result = await mcp.call_tool(name, arguments)
@@ -459,6 +473,25 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     reply_to_message_id="5")
                 self.assertEqual(sent["url"], "https://discord.com/channels/1/456/900")
                 await tool("discord_send_message", channel_id="123", content="General update")
+                target = {"channel_id": "456", "message_id": "5"}
+                default_reaction = await tool(react, **target)
+                self.assertEqual(default_reaction,
+                    {"status": "ok", "channelId": "456", "messageId": "5", "emoji": "👍"})
+                self.assertEqual(await tool(react, emoji="👍", **target), default_reaction)
+                self.assertEqual((await tool(react, emoji="👩🏽‍💻", **target))["emoji"], "👩🏽‍💻")
+                self.assertEqual((await tool(react, emoji="<a:wave:123456789>", **target))["emoji"], "wave:123456789")
+                updated = await tool("discord_read_messages", channel_id="456", limit=1)
+                self.assertCountEqual(updated["messages"][0]["reactions"],
+                    [{"emoji": emoji, "count": 1, "botReacted": True}
+                     for emoji in ("👍", "👩🏽‍💻", "wave:123456789")])
+                for args, code in [
+                    ({**target, "emoji": "not an emoji"}, "invalid_emoji"),
+                    ({**target, "message_id": "999"}, "discord_message_not_found"),
+                    ({**target, "channel_id": "789"}, "discord_access_denied"),
+                ]:
+                    error = await mcp.call_tool(react, args)
+                    self.assertTrue(error.isError)
+                    self.assertIn(code, error.content[0].text)
                 denied = await mcp.call_tool("discord_read_messages", {"channel_id": "789"})
                 self.assertTrue(denied.isError)
                 self.assertIn("discord_access_denied", denied.content[0].text)
@@ -467,6 +500,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.call("disconnect", session_id=session_id)
                 offline = await mcp.call_tool("discord_send_message", {"channel_id": "123", "content": "too late"})
                 self.assertTrue(offline.isError)
+                self.assertTrue((await mcp.call_tool(react, target)).isError)
         async with self.http.get(self.origin + "/test/chat-sent") as response:
             sent_messages = await response.json()
         self.assertEqual(len(sent_messages), 2)
