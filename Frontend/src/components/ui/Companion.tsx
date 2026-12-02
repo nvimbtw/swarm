@@ -16,14 +16,6 @@ const FPS: Record<CompanionPose, number> = {
   completed: 6,
   offline: 2,
 }
-// The pipe poses hold and rush instead of ticking evenly, in ms per frame (frames are listed
-// in scripts/companion-ascii.py). Sending: hold the roll up, a quick suck into the mouth, the
-// roll speeds up the pipe, then an empty pause. Receiving: the roll speeds up as it falls,
-// lands, the claw dips with the catch, then holds it.
-const FRAME_MS: Partial<Record<CompanionPose, number[]>> = {
-  'request-sent': [700, 160, 90, 70, 55, 55, 300, 500],
-  'request-received': [130, 90, 70, 60, 110, 140, 260, 900],
-}
 
 interface CompanionProps {
   pose: CompanionPose
@@ -73,20 +65,10 @@ export function Companion({ pose, size = 24, className }: CompanionProps) {
 
   useEffect(() => {
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
-    const timing = FRAME_MS[pose]
-    let timer: number
-    // Each frame waits its own time, so one timeout per frame rather than a fixed interval.
-    const next = (shown: number) => {
-      timer = window.setTimeout(() => {
-        if (document.hidden) return next(shown)
-        setTick(shown + 1)
-        next(shown + 1)
-      }, timing ? timing[shown % timing.length] : 1000 / FPS[pose])
-    }
-    next(tick)
-    return () => window.clearTimeout(timer)
-    // The loop carries its own count; restarting it on every tick would reset the timeout.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setTick((t) => t + 1)
+    }, 1000 / FPS[pose])
+    return () => window.clearInterval(timer)
   }, [pose])
 
   useEffect(() => {
