@@ -23,7 +23,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       <Sidebar theme={theme} onToggleTheme={toggleTheme} />
       <MobileBar theme={theme} onToggleTheme={toggleTheme} />
 
-      <div className="lg:pl-60">
+      {/* Clip the full-width header texture so it never adds a horizontal scrollbar. */}
+      <div className="overflow-x-clip lg:pl-60">
         <main
           id="main"
           tabIndex={-1}

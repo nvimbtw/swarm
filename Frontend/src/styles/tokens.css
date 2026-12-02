@@ -114,8 +114,7 @@
   --texture-ink: var(--palette-lotus-800);
   --texture-warm: var(--palette-clay-light);
   --texture-opacity: 0.065;
-  --texture-warm-opacity: 0.16;
-  --texture-glyph-size: 14px;
+  --texture-warm-opacity: 0.1;
 
   --throbber-base: var(--palette-lotus-300);
   --throbber-spark: var(--palette-steel-600);

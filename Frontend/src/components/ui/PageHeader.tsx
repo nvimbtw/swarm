@@ -9,8 +9,11 @@ interface PageHeaderProps {
 
 export function PageHeader({ title, stats = [], actions }: PageHeaderProps) {
   return (
-    <header className="relative overflow-hidden">
-      <SectionTexture />
+    <header className="relative">
+      {/* The texture runs the full width beside the sidebar, past the capped content column. */}
+      <div className="pointer-events-none absolute inset-y-0 left-1/2 w-screen -translate-x-1/2 lg:w-[calc(100vw-15rem)]">
+        <SectionTexture />
+      </div>
       <div className="relative flex flex-col gap-5 py-7 sm:py-9 md:flex-row md:items-end md:justify-between">
         <div>
           <h1 className="font-display text-3xl font-medium text-ink">{title}</h1>

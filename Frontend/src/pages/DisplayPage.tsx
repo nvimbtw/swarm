@@ -9,6 +9,7 @@ import { useDiagnostics } from '../lib/use-diagnostics'
 import { POSE_LABEL, POSE_TONE } from '../components/ui/pose'
 import { buttonClass } from '../components/ui/button'
 import { Companion } from '../components/ui/Companion'
+import { SectionTexture } from '../components/shell/SectionTexture'
 import { RequestStateWord, StateWord } from '../components/ui/StateWord'
 import { Throbber } from '../components/ui/Throbber'
 
@@ -21,7 +22,7 @@ const EXIT_VISIBLE_MS = 5000
 // Touch targets on the Pi screen need at least 44px.
 const touch = 'h-11 px-4'
 const tile =
-  'flex min-h-0 flex-col items-center justify-center gap-1 rounded-sheet border border-line bg-surface p-3 text-center transition-colors duration-[var(--duration-fast)] hover:bg-hover active:bg-selected'
+  'flex min-h-0 flex-col items-center justify-center gap-1 rounded-sheet border border-line bg-surface/85 p-3 text-center transition-colors duration-[var(--duration-fast)] hover:bg-hover active:bg-selected'
 
 function personData(owner: string) {
   const own = sessions.filter((session) => session.owner === owner)
@@ -87,6 +88,10 @@ function Menu({ onOpen }: { onOpen: (owner: string) => void }) {
           <Line label="Board">
             <span className="text-ink-secondary">all items</span>
           </Line>
+          {/* A second line like the person tiles keeps every name on the same row. */}
+          <Line label="People">
+            <span className="text-ink-secondary">{owners.length}</span>
+          </Line>
         </button>
       </div>
 
@@ -147,11 +152,15 @@ function Board({ owner, onBack }: { owner: string; onBack: () => void }) {
                 <StateWord state={state} className="text-sm font-medium" />
                 <span className="text-xs text-ink-muted">{column.length}</span>
               </h2>
-              <ul className="mt-2 flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain">
-                {column.map((item) => (
-                  <BoardCard key={item.id} item={item} showOwner={team} />
-                ))}
-              </ul>
+              {column.length > 0 ? (
+                <ul className="mt-2 flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain">
+                  {column.map((item) => (
+                    <BoardCard key={item.id} item={item} showOwner={team} />
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-2 text-xs text-ink-muted">Nothing here</p>
+              )}
             </section>
           )
         })}
@@ -172,7 +181,7 @@ function StatusBar() {
   }, [showExit])
 
   return (
-    <footer className="flex h-11 shrink-0 items-center justify-between gap-3">
+    <footer className="relative flex h-11 shrink-0 items-center justify-between gap-3">
       <button
         type="button"
         onClick={() => setShowExit((shown) => !shown)}
@@ -213,8 +222,9 @@ export function DisplayPage() {
   })
 
   return (
-    <div className="flex h-svh flex-col gap-2 overflow-hidden bg-canvas px-3 pt-3">
-      <main className="flex min-h-0 flex-1 flex-col">
+    <div className="relative flex h-svh flex-col gap-2 overflow-hidden bg-canvas px-3 pt-3">
+      <SectionTexture />
+      <main className="relative flex min-h-0 flex-1 flex-col">
         {owner ? <Board owner={owner} onBack={() => setOwner(null)} /> : <Menu onOpen={setOwner} />}
       </main>
       <StatusBar />
