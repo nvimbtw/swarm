@@ -17,6 +17,17 @@ describe('SectionTexture', () => {
     expect(lines[0].slice(0, 84)).not.toBe(lines[0].slice(84, 168))
   })
 
+  it('splits each cell into exactly one of the two layers', () => {
+    const draw = matrixRain.default()
+    const drops = rainText(draw, 3)
+    const back = rainText(draw, 3, 1, 1, 'backdrop')
+    expect(back).toHaveLength(drops.length)
+    // No cell is drawn by both layers, and the backdrop covers far more cells than the drops.
+    expect([...drops].some((ch, i) => ch.trim() && back[i].trim())).toBe(false)
+    const filled = (text: string) => text.replace(/\s/g, '').length
+    expect(filled(back)).toBeGreaterThan(filled(drops))
+  })
+
   it('renders hidden from assistive tech without a diagnostics provider', () => {
     const { container } = render(<SectionTexture />)
     expect(container.firstElementChild).toHaveAttribute('aria-hidden', 'true')
