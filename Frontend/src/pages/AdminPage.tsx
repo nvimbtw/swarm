@@ -1,6 +1,15 @@
 import { useReducer } from 'react'
 import { Link } from 'react-router-dom'
 import {
+  initiatives,
+  nowRequest,
+  requests,
+  sessionById,
+  sessions,
+  workItems,
+  history,
+} from '../data/fixtures'
+import {
   adminReducer,
   groupWorkItems,
   initialAdminState,
@@ -8,19 +17,22 @@ import {
   workCounts,
 } from '../lib/admin-state'
 import { buttonClass } from '../components/ui/button'
-import { ExternalIcon } from '../components/ui/icons'
+import { ExternalIcon, PauseIcon, PlayIcon } from '../components/ui/icons'
 import { PageHeader } from '../components/ui/PageHeader'
 import { QueuePanel } from '../components/admin/QueuePanel'
 import { SessionList } from '../components/admin/SessionList'
 import { Workbench } from '../components/admin/Workbench'
-import { cn } from '../lib/cn'
 import { connectionStatus } from '../lib/connection-status'
 import { usePageMeta } from '../lib/document-meta'
-import { dashboardNote, useDashboard } from '../lib/use-dashboard'
 import { useDiagnostics } from '../lib/use-diagnostics'
 
 export function AdminPage() {
-  const [state, dispatch] = useReducer(adminReducer, initialAdminState)
+  // The preview opens with the waiting request selected so the queue-to-workbench
+  // relationship (and the steel marker) is visible in the default picture.
+  const [state, dispatch] = useReducer(adminReducer, {
+    ...initialAdminState,
+    selectedItemId: '409',
+  })
 
   usePageMeta({
     title: 'Admin · Swarm',
@@ -29,13 +41,10 @@ export function AdminPage() {
   })
 
   const live = connectionStatus(useDiagnostics())
-  const dashboard = useDashboard()
-  const { sessions = [], nowRequest = null, requests = [], history = [], initiatives = [], workItems = [] } =
-    dashboard.data ?? {}
   const counts = workCounts(workItems)
   const waiting = waitingCount(requests)
   const groups = groupWorkItems(initiatives, workItems, state.collapsedGroupIds)
-  const allCollapsed = initiatives.length > 0 && state.collapsedGroupIds.length === initiatives.length
+  const allCollapsed = state.collapsedGroupIds.length === initiatives.length
 
   return (
     <>
@@ -43,8 +52,8 @@ export function AdminPage() {
         title="Admin"
         stats={[
           { value: live.count ?? '—', label: live.noun },
-          { value: dashboard.data ? waiting : '—', label: 'waiting' },
-          { value: dashboard.data ? counts.active : '—', label: 'active' },
+          { value: waiting, label: 'waiting' },
+          { value: counts.active, label: 'active' },
         ]}
         actions={
           <>
@@ -60,12 +69,22 @@ export function AdminPage() {
               Open Discord
               <ExternalIcon />
             </a>
+            <button
+              type="button"
+              onClick={() => dispatch({ type: 'toggle-queue' })}
+              className={buttonClass('primary')}
+              aria-pressed={state.queuePaused}
+            >
+              {state.queuePaused ? <PlayIcon /> : <PauseIcon />}
+              {state.queuePaused ? 'Resume queue' : 'Pause queue'}
+            </button>
           </>
         }
       />
 
-      <p className={cn('mb-6 text-xs', dashboard.error ? 'text-warning' : 'text-ink-muted')}>
-        {dashboardNote(dashboard)}
+      <p className="mb-6 text-xs text-ink-muted">
+        Sessions, queue, and work use demo data. The connection count is live from the server;
+        Overview lists each connection.
       </p>
 
       <div className="grid gap-10 xl:grid-cols-[360px_minmax(0,1fr)] xl:gap-12">
@@ -75,11 +94,11 @@ export function AdminPage() {
             onTabChange={(id) =>
               dispatch({ type: 'set-tab', tab: id === 'history' ? 'history' : 'queue' })
             }
-            paused={false}
+            paused={state.queuePaused}
             nowRequest={nowRequest}
             requests={requests}
             history={history}
-            sessionFor={(request) => sessions.find((session) => session.id === request.sessionId)}
+            sessionFor={(request) => sessionById(request.sessionId)}
             selectedItemId={state.selectedItemId}
             onSelectItem={(id) => dispatch({ type: 'select-item', id })}
           />

@@ -1,4 +1,4 @@
-import type { Request, Session } from '../../data/dashboard'
+import type { Request, Session } from '../../data/fixtures'
 import { cn } from '../../lib/cn'
 import { Companion } from '../ui/Companion'
 import { RequestStateWord } from '../ui/StateWord'

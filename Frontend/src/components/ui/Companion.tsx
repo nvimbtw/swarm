@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { CompanionPose } from '../../data/dashboard'
+import type { CompanionPose } from '../../data/fixtures'
 import { cn } from '../../lib/cn'
 import { COMPANION_ART } from './companion-frames'
 

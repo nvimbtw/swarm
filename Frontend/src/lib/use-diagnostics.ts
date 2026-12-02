@@ -23,23 +23,16 @@ function isSnapshot(value: unknown): value is DiagnosticsSnapshot {
   )
 }
 
-export interface PolledState<T> {
-  data: T | null
-  updatedAt: Date | null
-  error: string | null
-}
-
 /**
- * Polls a same-origin JSON endpoint: one request at a time, each starting `refreshMs` after
- * the last one finished, paused while the tab is hidden. Keeps the last good value on error.
+ * The single polling loop for the diagnostics snapshot. Mounted once by
+ * DiagnosticsProvider; everything else reads the result with useDiagnostics().
  */
-export function usePolling<T>(
-  url: string,
-  isValid: (value: unknown) => value is T,
-  what: string,
-  refreshMs = REFRESH_MS,
-): PolledState<T> {
-  const [state, setState] = useState<PolledState<T>>({ data: null, updatedAt: null, error: null })
+export function useDiagnosticsPolling(): DiagnosticsState {
+  const [state, setState] = useState<DiagnosticsState>({
+    snapshot: null,
+    updatedAt: null,
+    error: null,
+  })
 
   useEffect(() => {
     let disposed = false
@@ -53,35 +46,33 @@ export function usePolling<T>(
       const timeout = window.setTimeout(() => controller.abort(), TIMEOUT_MS)
 
       try {
-        const response = await fetch(url, {
+        const response = await fetch(DIAGNOSTICS_URL, {
           signal: controller.signal,
           cache: 'no-store',
           credentials: 'same-origin',
         })
 
         if (!response.ok) {
-          // Show the server's own reason when it sends one, such as a missing database file.
-          const body = (await response.json().catch(() => null)) as { error?: unknown } | null
-          throw new Error(typeof body?.error === 'string' ? body.error : `The server returned HTTP ${response.status}.`)
+          throw new Error(`The server returned HTTP ${response.status}.`)
         }
 
-        const data: unknown = await response.json()
-        if (!isValid(data)) {
-          throw new Error(`The server returned unexpected ${what} data.`)
+        const snapshot: unknown = await response.json()
+        if (!isSnapshot(snapshot)) {
+          throw new Error('The server returned an unexpected diagnostics snapshot.')
         }
 
         if (!disposed) {
-          setState({ data, updatedAt: new Date(), error: null })
+          setState({ snapshot, updatedAt: new Date(), error: null })
         }
       } catch (error) {
         if (!disposed) {
           const message = controller.signal.aborted
-            ? `The ${what} request timed out.`
+            ? 'The diagnostics request timed out.'
             : error instanceof SyntaxError
               ? 'The server returned a response that is not JSON.'
               : error instanceof Error
                 ? error.message
-                : `The ${what} request failed.`
+                : 'The diagnostics request failed.'
 
           // Preserve the last successful snapshot, but show it as stale in the UI.
           setState((current) => ({ ...current, error: message }))
@@ -98,7 +89,7 @@ export function usePolling<T>(
     function schedule() {
       if (disposed || refreshTimer !== undefined || activeRequest) return
       if (document.visibilityState === 'hidden') return
-      refreshTimer = window.setTimeout(() => void refresh(), refreshMs)
+      refreshTimer = window.setTimeout(() => void refresh(), REFRESH_MS)
     }
 
     function onVisibilityChange() {
@@ -116,18 +107,9 @@ export function usePolling<T>(
       window.clearTimeout(refreshTimer)
       activeRequest?.abort()
     }
-  }, [url, isValid, what, refreshMs])
+  }, [])
 
   return state
-}
-
-/**
- * The single polling loop for the diagnostics snapshot. Mounted once by
- * DiagnosticsProvider; everything else reads the result with useDiagnostics().
- */
-export function useDiagnosticsPolling(): DiagnosticsState {
-  const { data, updatedAt, error } = usePolling(DIAGNOSTICS_URL, isSnapshot, 'diagnostics')
-  return { snapshot: data, updatedAt, error }
 }
 
 export const DiagnosticsContext = createContext<DiagnosticsState | null>(null)

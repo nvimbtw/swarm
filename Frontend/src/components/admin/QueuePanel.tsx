@@ -1,5 +1,5 @@
 import type { AdminTab, RequestState } from '../../lib/admin-state'
-import type { HistoryEvent, Request, Session } from '../../data/dashboard'
+import type { HistoryEvent, Request, Session } from '../../data/fixtures'
 import { cn } from '../../lib/cn'
 import { EmptyState } from '../ui/EmptyState'
 import { PauseIcon } from '../ui/icons'
@@ -11,7 +11,7 @@ interface QueuePanelProps {
   tab: AdminTab
   onTabChange: (id: string) => void
   paused: boolean
-  nowRequest: Request | null
+  nowRequest: Request
   requests: Request[]
   history: HistoryEvent[]
   sessionFor: (request: Request) => Session | undefined
@@ -34,9 +34,7 @@ export function QueuePanel({
   selectedItemId,
   onSelectItem,
 }: QueuePanelProps) {
-  const queueCount = requests.length + (nowRequest ? 1 : 0)
-  // Requests not tied to a work item have nothing to select in the Workbench.
-  const select = (itemId: string | null) => (itemId ? onSelectItem(itemId) : undefined)
+  const queueCount = requests.length + 1
   const waiting = countByState(requests, 'waiting')
 
   return (
@@ -73,14 +71,12 @@ export function QueuePanel({
           </p>
         ) : null}
 
-        {nowRequest ? (
-          <NowBand
-            request={nowRequest}
-            session={sessionFor(nowRequest)}
-            selected={nowRequest.itemId !== null && selectedItemId === nowRequest.itemId}
-            onSelect={() => select(nowRequest.itemId)}
-          />
-        ) : null}
+        <NowBand
+          request={nowRequest}
+          session={sessionFor(nowRequest)}
+          selected={selectedItemId === nowRequest.itemId}
+          onSelect={() => onSelectItem(nowRequest.itemId)}
+        />
 
         {requests.length > 0 ? (
           <ul className="mt-2 flex flex-col">
@@ -89,13 +85,13 @@ export function QueuePanel({
                 <RequestRow
                   request={request}
                   session={sessionFor(request)}
-                  selected={request.itemId !== null && selectedItemId === request.itemId}
-                  onSelect={() => select(request.itemId)}
+                  selected={selectedItemId === request.itemId}
+                  onSelect={() => onSelectItem(request.itemId)}
                 />
               </li>
             ))}
           </ul>
-        ) : nowRequest ? null : (
+        ) : (
           <div className="mt-4">
             <EmptyState
               title="Nothing waiting"
@@ -111,11 +107,6 @@ export function QueuePanel({
         aria-labelledby="queue-tab-history"
         hidden={tab !== 'history'}
       >
-        {history.length === 0 ? (
-          <div className="mt-4">
-            <EmptyState title="No history yet" body="Requests, sessions and work item changes are logged here." />
-          </div>
-        ) : null}
         <ol className="mt-4 flex flex-col">
           {history.map((event) => (
             <li key={event.id} className="flex items-baseline gap-3 py-2.5">
@@ -124,7 +115,7 @@ export function QueuePanel({
                 <span
                   className={cn(
                     'block text-sm',
-                    event.kind === 'permission' || event.kind === 'failed' ? 'text-danger' : 'text-ink',
+                    event.kind === 'permission' ? 'text-danger' : 'text-ink',
                   )}
                 >
                   {event.text}

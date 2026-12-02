@@ -2,7 +2,7 @@ import type { WorkGroup, WorkItem } from '../../lib/admin-state'
 import { cn } from '../../lib/cn'
 import { buttonClass } from '../ui/button'
 import { EmptyState } from '../ui/EmptyState'
-import { ChevronRightIcon } from '../ui/icons'
+import { ChevronRightIcon, ExternalIcon } from '../ui/icons'
 import { StateWord } from '../ui/StateWord'
 
 interface WorkItemRowProps {
@@ -70,14 +70,6 @@ export function Workbench({
       </div>
 
       <div className="mt-2">
-        {groups.length === 0 ? (
-          <div className="mt-3">
-            <EmptyState
-              title="No work items yet"
-              body="Items that agents create with the workspace tools appear here."
-            />
-          </div>
-        ) : null}
         {groups.map((group) => {
           const panelId = `workbench-group-${group.id}`
           return (
@@ -115,7 +107,21 @@ export function Workbench({
                     ))}
                   </ul>
                 ) : (
-                  <EmptyState title="No items yet" body="Work items in this initiative appear here." />
+                  <EmptyState
+                    title="No documentation items yet"
+                    body="Create one from a #docs thread."
+                    action={
+                      <a
+                        href="https://discord.com"
+                        target="_blank"
+                        rel="noreferrer"
+                        className={buttonClass('quiet')}
+                      >
+                        Open #docs
+                        <ExternalIcon />
+                      </a>
+                    }
+                  />
                 )}
               </div>
             </section>

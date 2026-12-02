@@ -1,11 +1,10 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import type { DashboardData } from '../data/dashboard'
+import { nowRequest, requests, sessionById, sessions, workItems } from '../data/fixtures'
 import { waitingCount, type WorkItem, type WorkState } from '../lib/admin-state'
 import { cn } from '../lib/cn'
 import { connectionStatus } from '../lib/connection-status'
 import { usePageMeta } from '../lib/document-meta'
-import { useDashboard } from '../lib/use-dashboard'
 import { useDiagnostics } from '../lib/use-diagnostics'
 import { POSE_LABEL, POSE_TONE } from '../components/ui/pose'
 import { buttonClass } from '../components/ui/button'
@@ -15,14 +14,8 @@ import { RequestStateWord, StateWord } from '../components/ui/StateWord'
 import { Throbber } from '../components/ui/Throbber'
 
 const COLUMNS: WorkState[] = ['open', 'in-progress', 'verification', 'closed']
-const EMPTY: DashboardData = {
-  sessions: [],
-  nowRequest: null,
-  requests: [],
-  history: [],
-  initiatives: [],
-  workItems: [],
-}
+const allRequests = [nowRequest, ...requests]
+const owners = [...new Set(sessions.map((session) => session.owner))]
 const EVERYONE = 'Everyone'
 const EXIT_VISIBLE_MS = 5000
 
@@ -31,22 +24,13 @@ const touch = 'h-11 px-4'
 const tile =
   'flex min-h-0 flex-col items-center justify-center gap-1 rounded-sheet border border-line bg-surface/85 p-3 text-center transition-colors duration-[var(--duration-fast)] hover:bg-hover active:bg-selected'
 
-function useBoard() {
-  const data = useDashboard().data ?? EMPTY
-  const all = data.nowRequest ? [data.nowRequest, ...data.requests] : data.requests
+function personData(owner: string) {
+  const own = sessions.filter((session) => session.owner === owner)
   return {
-    ...data,
-    all,
-    owners: [...new Set(data.sessions.map((session) => session.owner))],
-    person(owner: string) {
-      const own = data.sessions.filter((session) => session.owner === owner)
-      return {
-        // The busiest pose stands for the person on the menu.
-        lead: own.find((session) => session.pose === 'generating') ?? own.find((s) => s.connected) ?? own[0],
-        current: all.find((request) => own.some((session) => session.id === request.sessionId)),
-        items: data.workItems.filter((item) => item.owner === owner),
-      }
-    },
+    // The busiest pose stands for the person on the menu.
+    lead: own.find((session) => session.pose === 'generating') ?? own.find((s) => s.connected) ?? own[0],
+    current: allRequests.find((request) => sessionById(request.sessionId)?.owner === owner),
+    items: workItems.filter((item) => item.owner === owner),
   }
 }
 
@@ -60,7 +44,7 @@ function Line({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function PersonTile({ owner, onOpen }: { owner: string; onOpen: () => void }) {
-  const { lead, current } = useBoard().person(owner)
+  const { lead, current } = personData(owner)
   return (
     <button type="button" onClick={onOpen} className={tile}>
       {lead ? <Companion pose={lead.pose} size={88} /> : null}
@@ -88,7 +72,6 @@ function Stat({ value, label }: { value: ReactNode; label: string }) {
 
 function Menu({ onOpen }: { onOpen: (owner: string) => void }) {
   const { snapshot } = useDiagnostics()
-  const { owners, workItems, all } = useBoard()
   const active = workItems.filter((item) => item.state !== 'closed').length
 
   return (
@@ -116,7 +99,7 @@ function Menu({ onOpen }: { onOpen: (owner: string) => void }) {
         <Stat value={snapshot?.activeConnectionCount ?? '—'} label="live connections" />
         <Stat value={snapshot?.uptime ?? '—'} label="server uptime" />
         <Stat value={active} label="active items" />
-        <Stat value={waitingCount(all)} label="need a reply" />
+        <Stat value={waitingCount(allRequests)} label="need a reply" />
       </div>
     </div>
   )
@@ -135,10 +118,9 @@ function BoardCard({ item, showOwner }: { item: WorkItem; showOwner: boolean }) 
 }
 
 function Board({ owner, onBack }: { owner: string; onBack: () => void }) {
-  const board = useBoard()
   const team = owner === EVERYONE
-  const person = team ? undefined : board.person(owner)
-  const items = person ? person.items : board.workItems
+  const person = team ? undefined : personData(owner)
+  const items = person ? person.items : workItems
   const current = person?.current
 
   return (
@@ -190,7 +172,6 @@ function Board({ owner, onBack }: { owner: string; onBack: () => void }) {
 /** The status line along the bottom. Tapping it reveals Exit for a few seconds. */
 function StatusBar() {
   const status = connectionStatus(useDiagnostics())
-  const dashboard = useDashboard()
   const [showExit, setShowExit] = useState(false)
 
   useEffect(() => {
@@ -215,7 +196,7 @@ function StatusBar() {
         <span className="truncate text-ink-secondary">
           {status.tone === 'live' ? 'Connected to Swarm' : status.note}
           {status.count !== null ? ` · ${status.count} ${status.noun}` : ''}
-          {dashboard.error ? ' · people and work unavailable' : ' · people and work from the Swarm database'}
+          {' · people and work are demo data'}
         </span>
       </button>
       {showExit ? (
