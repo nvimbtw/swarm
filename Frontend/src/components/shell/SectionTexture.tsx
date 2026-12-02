@@ -39,7 +39,7 @@ export function rainText(draw: ReturnType<typeof matrixRain.default>, seconds: n
  */
 export function SectionTexture({ tone = 'ink' }: { tone?: 'ink' | 'warm' }) {
   const ref = useRef<HTMLPreElement>(null)
-  const elapsed = useRef(0)
+  const elapsed = useRef<number | null>(null)
   const diagnostics = useContext(DiagnosticsContext)
   const live = diagnostics ? connectionStatus(diagnostics).tone === 'live' : false
   const color = tone === 'warm' ? 'var(--texture-warm)' : 'var(--texture-ink)'
@@ -49,10 +49,12 @@ export function SectionTexture({ tone = 'ink' }: { tone?: 'ink' | 'warm' }) {
     const pre = ref.current
     if (!pre) return
     const draw = matrixRain.default()
+    // A random start keeps several textures on one page from falling in lockstep.
+    elapsed.current ??= Math.random() * 100
     const paint = () => {
       const cols = Math.max(1, Math.ceil(pre.clientWidth / (PIECE_COLS * GLYPH_W)))
       const rows = Math.max(1, Math.ceil(pre.clientHeight / (PIECE_ROWS * LINE_H)))
-      pre.textContent = rainText(draw, elapsed.current, cols, rows)
+      pre.textContent = rainText(draw, elapsed.current ?? 0, cols, rows)
     }
     paint()
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
@@ -64,7 +66,7 @@ export function SectionTexture({ tone = 'ink' }: { tone?: 'ink' | 'warm' }) {
       const step = now - last
       last = now
       if (document.hidden) return
-      elapsed.current += (step / 1000) * speed
+      elapsed.current = (elapsed.current ?? 0) + (step / 1000) * speed
       paint()
     }, 1000 / FPS)
     return () => window.clearInterval(timer)
