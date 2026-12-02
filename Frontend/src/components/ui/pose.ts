@@ -1,4 +1,4 @@
-import type { CompanionPose } from '../../data/fixtures'
+import type { CompanionPose } from '../../data/dashboard'
 
 export const POSE_LABEL: Record<CompanionPose, string> = {
   generating: 'generating',

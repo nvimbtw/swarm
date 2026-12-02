@@ -1,8 +1,11 @@
 import { writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
+import type { Connect, Plugin } from 'vite'
 import { defineConfig } from 'vitest/config'
+import { loadDashboard } from './server/dashboard-data'
 
 // GitHub Pages project sites serve from /repo/, Vercel from /. Never hardcode.
 function normalizeBase(path: string | undefined) {
@@ -54,9 +57,36 @@ function githubPagesSpaFallback() {
   }
 }
 
+// The backend keeps sessions, requests and work items in SQLite but serves none of it to browsers,
+// so the dev and preview servers answer /data/dashboard by reading that file read-only.
+// Both servers listen on localhost only unless started with --host; this data has no login.
+const swarmDb = resolve(
+  fileURLToPath(new URL('.', import.meta.url)),
+  process.env.SWARM_DB || '../Backend/Swarm.Server/Data/swarm.db',
+)
+
+function swarmDashboardData(): Plugin {
+  const handler: Connect.NextHandleFunction = (req, res, next) => {
+    if (req.url?.split('?')[0] !== '/data/dashboard') return next()
+    res.setHeader('Content-Type', 'application/json')
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      res.end(JSON.stringify(loadDashboard(swarmDb)))
+    } catch (error) {
+      res.statusCode = 503
+      res.end(JSON.stringify({ error: error instanceof Error ? error.message : 'The database could not be read.' }))
+    }
+  }
+  return {
+    name: 'swarm-dashboard-data',
+    configureServer: (server) => void server.middlewares.use(handler),
+    configurePreviewServer: (server) => void server.middlewares.use(handler),
+  }
+}
+
 export default defineConfig({
   base,
-  plugins: [react(), tailwindcss(), githubPagesSpaFallback()],
+  plugins: [react(), tailwindcss(), githubPagesSpaFallback(), swarmDashboardData()],
   server: { proxy: apiProxy },
   preview: { proxy: apiProxy },
   test: {
