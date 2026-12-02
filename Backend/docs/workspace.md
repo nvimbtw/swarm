@@ -18,9 +18,9 @@ Compatibility choices:
 
 ## Discord integration points
 
-Workspace writes commit before any future Discord side effect. TODO comments mark the handoff. Initiatives, work items and documents have nullable unique ThreadID references; the Discord implementation can create a Thread under a project Channel and attach it later. DocumentRevision.PublishState starts as `pending`. Publishing should record each DiscordMessage part in DocumentMessage and then mark that revision published. Soft deletes preserve thread mappings, document revisions and work-item events for later archival.
+Workspace writes commit before Discord side effects. Initiatives, work items and documents have nullable unique ThreadID references. When a mapped project channel exists, the Discord publisher creates a thread, attaches it to the item and sends a create/update summary. Deletes archive the linked thread and mark the database mapping deleted. DocumentRevision.PublishState starts as `pending`; publishing sends versioned Markdown parts, records each DiscordMessage in DocumentMessage and then marks the revision published. Soft deletes preserve document revisions and work-item events for later archival.
 
-There is no new Discord publishing or Discord API call in workspace CRUD.
+Use `/setup-project` to create and persist a category and the standard initiative, issue, feature, PR, docs and stats channels. Use `/clean-project` with the project key to delete the mapped channels followed by their category. It also clears the Discord IDs from project records and detaches tracked items from deleted threads while preserving their workspace history.
 
 ## Provision a project before using its tools
 
@@ -41,7 +41,7 @@ The connector's project label is not an access grant. The operator can provision
 }
 ```
 
-Use that exact `Key` with `swarm connect --project swarm`. Startup creates the Server/Project and grants the configured users active Member rows. This provisioning is additive: removing an ID from configuration does not revoke existing membership. To revoke it, set that member's LeftAt in the database and remove the configuration grant so startup does not reactivate it. All active members of the same server can use that server's projects; project-specific roles/invitations are not implemented. The future Discord setup path can use the same tables instead of configuration.
+Use that exact `Key` with `swarm connect --project swarm`. Startup creates the Server/Project and grants the configured users active Member rows. This provisioning is additive: removing an ID from configuration does not revoke existing membership. To revoke it, set that member's LeftAt in the database and remove the configuration grant so startup does not reactivate it. All active members of the same server can use that server's projects; project-specific roles/invitations are not implemented. `/setup-project` also creates the same project/Channel records directly in Discord and `/clean-project` deletes the project's mapped channels and category.
 
 Every workspace call checks the attached session's paired owner against current database membership. It never trusts project, author or session overrides from a tool. Existing session registration and Discord tools continue working for labels that are not provisioned, but workspace tools return `project_unavailable_or_not_allowed` for them.
 
@@ -57,4 +57,4 @@ Writes are never replayed automatically. A lost response can mean the database c
 
 ## Verification
 
-Run `dotnet run --project Backend/Swarm.Server.Tests` for schema, startup idempotency, hierarchy, CRUD, version conflicts, revisions, attribution, pagination, literal search, disconnected lists and project authorization checks. The tests use disposable SQLite files, not the application's database. Connector tests exercise all fifteen tools over stdio MCP and the shared authenticated WebSocket, and verify that no Discord posts occur.
+Run `dotnet run --project Backend/Swarm.Server.Tests` for schema, startup idempotency, hierarchy, CRUD, version conflicts, revisions, attribution, pagination, literal search, disconnected lists and project authorization checks. The tests use disposable SQLite files, not the application's database. Connector tests exercise all fifteen tools over stdio MCP and the shared authenticated WebSocket.

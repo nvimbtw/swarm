@@ -4,8 +4,17 @@ using Swarm.Server.Workspace;
 
 namespace Swarm.Server.Db.Repositories;
 
-public sealed partial class WorkspaceRepository(DatabaseService database) : IWorkspaceRepository
+public sealed partial class WorkspaceRepository : IWorkspaceRepository
 {
+    private readonly DatabaseService database;
+    private readonly IWorkspaceDiscordPublisher? discord;
+
+    public WorkspaceRepository(DatabaseService database, IWorkspaceDiscordPublisher? discord = null)
+    {
+        this.database = database;
+        this.discord = discord;
+    }
+
     public async Task<object> ExecuteAsync(RegisteredSession session, string kind, WorkspaceRequest request,
         CancellationToken ct)
     {
@@ -40,15 +49,51 @@ public sealed partial class WorkspaceRepository(DatabaseService database) : IWor
             memberId = reader.GetInt64(1);
         }
 
-        object result = action switch
+        object result;
+        long? writtenId = null;
+        string? writtenTitle = null;
+        string? writtenStatus = null;
+        if (action is "create" or "update" or "delete")
         {
-            "list" => await ReadPageAsync(connection, transaction, entity, table, projectId, request, ct),
-            "get" => new { item = await GetAsync(connection, transaction, entity, table, projectId, request.Id!.Value, ct) },
-            _ => await WriteAsync(connection, transaction, entity, table, action, projectId, memberId, session.SessionId, request, ct)
-        };
+            var write = await WriteAsync(connection, transaction, entity, table, action, projectId, memberId,
+                session.SessionId, request, ct);
+            result = write.Result;
+            writtenId = write.Id;
+            writtenTitle = request.Title?.Trim();
+            writtenStatus = request.Status;
+        }
+        else
+        {
+            result = action == "list"
+                ? await ReadPageAsync(connection, transaction, entity, table, projectId, request, ct)
+                : new { item = await GetAsync(connection, transaction, entity, table, projectId, request.Id!.Value, ct) };
+        }
         transaction.Commit();
-        // TODO: Show create/update/delete changes in Discord here, after the database commit.
-        // Create/update/archive the linked thread. Publish pending document revisions into DocumentMessage parts.
+
+        if (writtenId is long id && discord is not null)
+        {
+            string title = writtenTitle ?? await ReadTitleAsync(projectId, entity, id, ct);
+            await discord.AfterWriteAsync(projectId, entity, action, id, title, writtenStatus, ct);
+        }
+        if (entity == "document" && discord is not null)
+            await discord.PublishPendingDocumentsAsync(projectId, ct);
         return result;
+    }
+
+    private async Task<string> ReadTitleAsync(long projectId, string entity, long id, CancellationToken ct)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        string table = entity switch
+        {
+            "initiative" => "Initiative",
+            "work_item" => "WorkItem",
+            _ => "Document"
+        };
+        command.CommandText = $"SELECT Title FROM {table} WHERE ID=$id AND ProjectID=$project;";
+        command.Parameters.AddWithValue("$id", id);
+        command.Parameters.AddWithValue("$project", projectId);
+        return Convert.ToString(await command.ExecuteScalarAsync(ct)) ?? $"#{id}";
     }
 }
