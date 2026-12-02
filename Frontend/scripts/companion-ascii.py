@@ -29,6 +29,10 @@ SIZES = [32, 64, 128]
 FRAMES = 8
 # Whole-pixel hop per frame, in pixels of the 32 set, so motion steps instead of gliding.
 BOB = [0, 0, 1, 1, 0, 0, 1, 1]
+# The pipe poses play their fast travel frames in a few hundredths of a second (see FRAME_MS
+# in Companion.tsx), where a bob would twitch: sending gets one push at the handoff, receiving
+# none, since the catching claw already dips.
+POSE_BOB = {'request-sent': [0, 1, 0, 0, 0, 0, 0, 0], 'request-received': [0] * 8}
 
 Point = tuple[int, int]
 
@@ -324,7 +328,8 @@ def main() -> None:
         out.append(f'  {pixels}: {{')
         for pose in POSES:
             hexes, owners = colors[pose]
-            frames = [frame(SIDE, owner, pixels, BOB[i] * pixels / 32) for i, owner in enumerate(owners)]
+            bob = POSE_BOB.get(pose, BOB)
+            frames = [frame(SIDE, owner, pixels, bob[i] * pixels / 32) for i, owner in enumerate(owners)]
             assert all(len(line) == pixels for f in frames for line in f.split('\n')), pose
             out.append(f"    '{pose}': {{")
             out.append(f'      palette: {json.dumps(hexes)},')

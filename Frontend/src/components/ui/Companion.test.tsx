@@ -34,4 +34,18 @@ describe('Companion', () => {
     act(() => vi.advanceTimersByTime(1000 / 8))
     expect(canvas).toHaveAttribute('data-frame', '1')
   })
+
+  it('holds and rushes the send frames instead of ticking evenly', () => {
+    vi.useFakeTimers()
+    const { container } = render(<Companion pose="request-sent" size={88} />)
+    const canvas = container.querySelector('canvas')!
+    // The roll is held up to the pipe well past an even tick...
+    act(() => vi.advanceTimersByTime(600))
+    expect(canvas).toHaveAttribute('data-frame', '0')
+    // ...then sucked in and sent up the pipe in quick steps.
+    act(() => vi.advanceTimersByTime(100))
+    expect(canvas).toHaveAttribute('data-frame', '1')
+    act(() => vi.advanceTimersByTime(160 + 90 + 70))
+    expect(canvas).toHaveAttribute('data-frame', '4')
+  })
 })
