@@ -20,9 +20,10 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 POSES = ['generating', 'request-sent', 'request-received', 'away', 'completed', 'offline']
 KEYS = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'  # the ascii-magic kit's colour keys
-COLORS = 32  # enough that small accents like the green screen light survive
-SIZES = {'large': 32, 'small': 16}  # pixels per side
-BOB = [0, 0.5, 1, 0.5]  # vertical sample offset per frame, in pixels
+COLORS = 48  # enough for shading on the shell and face, and small accents like the screen light
+SIZES = {'large': 64, 'small': 32}  # pixels per side; half the 128px artwork keeps its detail
+BOB = [0, 0.5, 1, 0.5]  # vertical offset per frame, in pixels of a 32-pixel grid
+BOB_GRID = 32
 
 
 def square(pose: str) -> Image.Image:
@@ -80,7 +81,8 @@ def main() -> None:
         out.append(f'  {set_name}: {{')
         for pose in POSES:
             hexes, owner = colors[pose]
-            frames = [frame(art[pose].width, owner, pixels, dy) for dy in BOB]
+            # Scale the bob so every set moves the same visible distance.
+            frames = [frame(art[pose].width, owner, pixels, dy * pixels / BOB_GRID) for dy in BOB]
             assert all(len(line) == pixels for f in frames for line in f.split('\n')), pose
             out.append(f"    '{pose}': {{")
             out.append(f'      palette: {json.dumps(hexes)},')

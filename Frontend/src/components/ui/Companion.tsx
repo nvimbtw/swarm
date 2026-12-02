@@ -3,7 +3,7 @@ import type { CompanionPose } from '../../data/fixtures'
 import { cn } from '../../lib/cn'
 import { COMPANION_ART } from './companion-frames'
 
-// Below this the 32-pixel frames blur together, so small slots get the 16-pixel set.
+// Slots from this size up get the 64-pixel frames; smaller slots get the 32-pixel set.
 const LARGE_FROM = 64
 // The ascii-magic kit's colour keys: each frame character indexes the pose's palette.
 const KEYS = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
@@ -68,7 +68,8 @@ export function Companion({ pose, size = 24, className }: CompanionProps) {
       width={pixels}
       height={pixels}
       className={cn('shrink-0 select-none', className)}
-      style={{ width: size, height: size, imageRendering: 'pixelated' }}
+      // Crisp pixels when scaled up; smooth when a slot is smaller than the art, so no detail is dropped.
+      style={{ width: size, height: size, imageRendering: size >= pixels ? 'pixelated' : 'auto' }}
     />
   )
 }
