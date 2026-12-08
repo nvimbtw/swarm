@@ -1,8 +1,9 @@
 import asyncio
 import contextlib
-import fcntl
 import json
+import os
 from pathlib import Path
+import secrets
 import signal
 import uuid
 
@@ -10,12 +11,22 @@ import aiohttp
 
 from . import __version__
 from .backend import BackendError, BackendLink
+from .claude import Channel, ClaudeAdapter, identity_file
 from .codex import CodexAdapter
-from .codex_rpc import CodexError, CodexRpc
-from .mcp_setup import ensure_mcp, registration_command
-from .protocol import MAX_MESSAGE_BYTES, MAX_SESSIONS
-from .storage import Storage, backend_origin
+from .codex_rpc import CodexRpc
+from .harness import HarnessAdapter, HarnessError
+from .mcp_setup import SERVER_NAME, TOOLS, registration_command
+from .t3 import T3Adapter
+from .protocol import MAX_SESSIONS
+from .storage import Storage, backend_origin, read_json, write_json
 from .workspace_tools import WORKSPACE_OPERATIONS, WORKSPACE_FIELDS
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+MAX_LOCAL_REQUEST_BYTES = 128 * 1024
 
 
 class Connector:
@@ -23,7 +34,7 @@ class Connector:
         self.storage, self.http = storage, http
         self.links = {}
         self.pairings = {}
-        self.adapters = {}
+        self.adapters: dict[object, HarnessAdapter] = {}
 
     async def post(self, origin, path, payload):
         async with self.http.post(origin + path, json=payload, allow_redirects=False) as response:
@@ -38,17 +49,37 @@ class Connector:
                     "backends": [{"backend": origin, "state": link.state,
                                   "sessions": list(link.sessions.values())}
                                  for origin, link in self.links.items()]}
-        if operation in {"chat", "workspace", "mcp-status"} and request.get("auto"):
+        if request.get("auto") and operation in {
+                "chat", "workspace", "mcp-status", "claude-poll", "claude-reply", "disconnect"}:
+            harness = request.get("harness", "codex")
             native_id = request.get("harness_session_id")
             if not native_id:
                 raise BackendError("mcp_thread_identity_missing")
+            if harness == "claude":
+                try:
+                    identity = read_json(identity_file(self.storage.home, request["hook_id"]), {})
+                except (KeyError, ValueError):
+                    identity = {}
+                if identity.get("session_id") != native_id:
+                    raise BackendError("claude_live_session_identity_unavailable")
             matches = [(link, session) for link in self.links.values() for session in link.sessions.values()
                        if session.get("harness_session_id") == native_id and
-                       session["registration"]["harness"] == "codex"]
+                       session["registration"]["harness"] == harness]
             if len(matches) != 1:
                 raise BackendError("mcp_session_missing_or_ambiguous")
             link, session = matches[0]
-            return await self.session_tool(link, {**request, "session_id": session["registration"]["sessionId"]})
+            if harness == "claude" and identity.get("workspace") != session["workspace"]:
+                raise BackendError("claude_workspace_mismatch")
+            if operation in {"claude-poll", "claude-reply"}:
+                return await self.claude_channel(link, session, request)
+            if operation == "disconnect":
+                request = {**request, "backend": link.origin,
+                           "session_id": session["registration"]["sessionId"]}
+            else:
+                result = await self.session_tool(link, {**request, "session_id": session["registration"]["sessionId"]})
+                if operation == "mcp-status" and harness in {"claude", "t3"} and link.state == "connected":
+                    self.mark_mcp_ready(session)
+                return result
         origin = backend_origin(request["backend"])
         if operation == "pair-start":
             if len(self.pairings) >= 50:
@@ -87,6 +118,10 @@ class Connector:
         if operation == "disconnect":
             async with link.lock:
                 session = link.sessions.pop(request["session_id"], None)
+                if session and session["registration"]["harness"] == "claude" and "claude" in self.adapters:
+                    channel = self.adapters["claude"].channels.pop(request["session_id"], None)
+                    if channel:
+                        await ClaudeAdapter.reset(channel)
                 if session and link.state == "connected":
                     try:
                         await link.request("session.unregister", {"sessionId": request["session_id"]})
@@ -101,26 +136,85 @@ class Connector:
             return await self.session_tool(link, request)
         raise ValueError("Unknown operation")
 
+    @staticmethod
+    def mark_mcp_ready(session):
+        claude = session["registration"]["harness"] == "claude"
+        guidance = session.get("mcp", {}) if claude else {}
+        tools = TOOLS | {"swarm_channel_reply"} if claude else TOOLS
+        session["mcp"] = {**guidance, "ready": True, "state": "enabled",
+                          "server": SERVER_NAME, "tools": sorted(tools)}
+
+    async def claude_channel(self, link, session, request):
+        if (session["registration"]["harness"] != "claude" or
+                not session.get("control_requested") or session["state"] != "registered"):
+            raise BackendError("claude_channel_unavailable")
+        adapter = self.adapters["claude"]
+        receiver = str(uuid.UUID(request["receiver"]))
+        try:
+            if request["operation"] == "claude-poll":
+                return {"status": "ok", "event": await adapter.poll(session, receiver)}
+            output = request["output"]
+            if not isinstance(output, str):
+                raise BackendError("invalid_claude_reply")
+            verified = await adapter.reply(session, receiver, request["request_id"], output)
+            if verified:
+                async with link.lock:
+                    current = link.sessions.get(session["registration"]["sessionId"])
+                    if current is not session or not session.get("control_requested"):
+                        raise BackendError("claude_channel_unavailable")
+                    session["registration"]["control"] = True
+                    self.mark_mcp_ready(session)
+                    await self.register_when_connected(link, session)
+            return {"status": "ok"}
+        except HarnessError as error:
+            raise BackendError(str(error)) from None
+
+    async def monitor_claude_channels(self):
+        while True:
+            await asyncio.sleep(2)
+            adapter = self.adapters.get("claude")
+            if adapter is None:
+                continue
+            for link in list(self.links.values()):
+                for session in list(link.sessions.values()):
+                    registration = session["registration"]
+                    if registration["harness"] != "claude" or not registration["control"]:
+                        continue
+                    async with link.lock:
+                        session_id = registration["sessionId"]
+                        if link.sessions.get(session_id) is not session or not registration["control"]:
+                            continue
+                        channel = adapter.channels.get(session_id)
+                        if adapter.available(channel):
+                            continue
+                        registration["control"] = False
+                        if channel:
+                            await adapter.reset(channel)
+                        session["mcp"] = {**session.get("mcp", {}),
+                                          "ready": False, "state": "channel_unavailable"}
+                        await self.register_when_connected(link, session)
+
     async def setup_mcp(self, link, session):
-        if not session["registration"].get("control"):
+        harness = session["registration"]["harness"]
+        if not session.get("control_requested"):
             session["mcp"] = {"ready": False, "state": "manual_setup"}
             return
-        session["mcp"] = {"ready": False, "state": "pending"}
-        for _ in range(50):
-            if session["state"] != "pending" or link.state == "pairing_required":
-                break
-            await asyncio.sleep(0.1)
-        if session["state"] != "registered":
-            return
+        if harness == "codex":
+            session["mcp"] = {"ready": False, "state": "pending"}
+            for _ in range(50):
+                if session["state"] != "pending" or link.state == "pairing_required":
+                    break
+                await asyncio.sleep(0.1)
+            if session["state"] != "registered":
+                return
         try:
             async with asyncio.timeout(25):
-                adapter = self.adapters[session["codex_socket"]]
-                async with adapter.mcp_lock:
-                    session["mcp"] = await ensure_mcp(adapter.rpc, self.storage.home, session)
-        except (CodexError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
-            code = str(error) if isinstance(error, CodexError) else "mcp_setup_failed"
+                adapter = self.adapters[session["adapter_key"]]
+                session["mcp"] = await adapter.setup_mcp(self.storage.home, session)
+        except (HarnessError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
+            code = str(error) if isinstance(error, HarnessError) else "mcp_setup_failed"
             session["mcp"] = {"ready": False, "state": "failed", "error": code}
-            if code != "mcp_config_conflict":
+            if harness == "codex" and code != "mcp_config_conflict":
                 session["mcp"]["registration_command"] = registration_command(self.storage.home)
 
     async def session_tool(self, link, request):
@@ -145,7 +239,11 @@ class Connector:
         if kind in WORKSPACE_OPERATIONS:
             fields = WORKSPACE_FIELDS
         elif kind in {"discord.channel", "discord.read", "discord.send"}:
-            fields = {"channelId", "content", "replyToMessageId", "limit", "beforeMessageId"}
+            fields = {"channelId", "content", "replyToMessageId", "limit", "beforeMessageId", "afterMessageId"}
+        elif kind == "discord.react":
+            fields = {"channelId", "messageId", "emoji"}
+        elif kind == "discord.emojis":
+            fields = {"channelId", "query", "limit", "afterEmojiId"}
         else:
             raise BackendError("invalid_tool_operation")
         payload = {key: request[key] for key in fields if key in request}
@@ -170,20 +268,34 @@ class Connector:
                              s["workspace"] == request["workspace"] and
                              s["registration"]["harness"] == request["harness"] and
                              s["registration"]["projectId"] == request["project"]), None)
-            control = bool(request.get("control"))
+            harness = request["harness"]
+            control_requested = bool(request.get("control"))
             socket = request.get("codex_socket")
-            if control:
-                if request["harness"] != "codex" or not harness_id:
-                    raise BackendError("codex_control_requires_thread_id")
-                try:
-                    uuid.UUID(harness_id)
-                    adapter = self.adapters.setdefault(socket, CodexAdapter(CodexRpc(socket)))
-                    await adapter.attach({"harness_session_id": harness_id, "workspace": request["workspace"]})
-                except (ValueError, CodexError) as error:
-                    raise BackendError(str(error) if isinstance(error, CodexError) else "invalid_codex_thread_id") from None
+            adapter_key = None
+            if control_requested:
+                adapter_key = await self.attach_adapter(request)
+            if harness in {"claude", "t3"} and harness_id:
+                if any(s is not existing and s.get("harness_session_id") == harness_id and
+                       s["registration"]["harness"] == harness
+                       for backend in self.links.values() for s in backend.sessions.values()):
+                    raise BackendError("mcp_session_missing_or_ambiguous")
+            if existing is None and len(link.sessions) >= MAX_SESSIONS:
+                raise BackendError("session_limit")
+            channel = None
+            # Channel state contains local callbacks and must stay out of JSON responses.
+            session_id = existing["registration"]["sessionId"] if existing else str(uuid.uuid4())
+            if harness == "claude":
+                channel = self.adapters["claude"].channels.setdefault(session_id, Channel()) if control_requested else None
+                if channel is None and "claude" in self.adapters:
+                    removed = self.adapters["claude"].channels.pop(session_id, None)
+                    if removed:
+                        await ClaudeAdapter.reset(removed)
+            control = control_requested and (harness != "claude" or self.adapters["claude"].available(channel))
             if existing:
                 if "control" in request:
                     existing["registration"]["control"] = control
+                    existing["control_requested"] = control_requested
+                    existing["adapter_key"] = adapter_key
                     existing["codex_socket"] = socket if control else None
                 if request.get("name_explicit"):
                     existing["registration"]["name"] = request["name"]
@@ -191,20 +303,51 @@ class Connector:
                     existing["registration"]["mode"] = request["mode"]
                 await self.register_when_connected(link, existing)
                 return {"status": existing["state"], "session": existing}
-            if len(link.sessions) >= MAX_SESSIONS:
-                raise BackendError("session_limit")
-            session_id = str(uuid.uuid4())
             session = {
                 "registration": {
                     "sessionId": session_id, "name": request["name"], "projectId": request["project"],
-                    "harness": request["harness"], "mode": request["mode"], "control": control,
+                    "harness": harness, "mode": request["mode"], "control": control,
                 },
                 "workspace": request["workspace"], "harness_session_id": harness_id,
-                "codex_socket": socket, "state": "pending",
+                "codex_socket": socket, "adapter_key": adapter_key, "control_requested": control_requested,
+                "state": "pending",
             }
             link.sessions[session_id] = session
             await self.register_when_connected(link, session)
             return {"status": session["state"], "session": session}
+
+    async def attach_adapter(self, request):
+        harness = request["harness"]
+        native_id = request.get("harness_session_id")
+        if not native_id:
+            raise BackendError("codex_control_requires_thread_id" if harness == "codex"
+                               else "current_harness_session_id_required")
+        try:
+            if harness == "codex":
+                uuid.UUID(native_id)
+                key = request.get("codex_socket")
+                if key not in self.adapters:
+                    self.adapters[key] = CodexAdapter(CodexRpc(key))
+            elif harness == "claude":
+                uuid.UUID(native_id)
+                key = "claude"
+                if key not in self.adapters:
+                    self.adapters[key] = ClaudeAdapter()
+            elif harness == "t3":
+                cli = request.get("t3_cli")
+                if not cli:
+                    raise BackendError("t3_cli_missing_install_or_set_t3code_cli_path")
+                key = ("t3", cli, request.get("t3_home"))
+                if key not in self.adapters:
+                    self.adapters[key] = T3Adapter(cli, request.get("t3_home"))
+            else:
+                raise BackendError("harness_control_unsupported")
+            await self.adapters[key].attach(request)
+        except ValueError:
+            raise BackendError(f"invalid_{harness}_thread_id") from None
+        except HarnessError as error:
+            raise BackendError(str(error)) from None
+        return key
 
     @staticmethod
     async def register_when_connected(link, session):
@@ -226,6 +369,10 @@ class Connector:
         try:
             line = await asyncio.wait_for(reader.readline(), 10)
             request = json.loads(line)
+            if os.name == "nt":
+                supplied = request.pop("_auth", "")
+                if not isinstance(supplied, str) or not secrets.compare_digest(supplied, self.storage.auth_token):
+                    raise BackendError("unauthorized_local_client")
             result = await self.dispatch(request)
         except BackendError as error:
             result = {"status": "error", "error": str(error)}
@@ -248,27 +395,55 @@ async def serve(home):
     home = Path(home).expanduser().resolve()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     home.chmod(0o700)
-    # Lock before unlinking a socket, including sockets left behind by a crashed service.
     with (home / "connector.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                lock.seek(0, os.SEEK_END)
+                if lock.tell() == 0:
+                    lock.write("\0")
+                    lock.flush()
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
             raise BackendError("A connector is already running for this home directory.") from None
         storage = Storage(home)
-        storage.socket.unlink(missing_ok=True)
+        if os.name != "nt":
+            storage.socket.unlink(missing_ok=True)
+        else:
+            storage.endpoint.unlink(missing_ok=True)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http:
             connector = Connector(storage, http)
-            server = await asyncio.start_unix_server(connector.handle, path=storage.socket, limit=MAX_MESSAGE_BYTES)
-            storage.socket.chmod(0o600)
+            if os.name == "nt":
+                server = await asyncio.start_server(connector.handle, "127.0.0.1", 0,
+                                                    limit=MAX_LOCAL_REQUEST_BYTES)
+                storage.auth_token = secrets.token_urlsafe(32)
+                port = server.sockets[0].getsockname()[1]
+                write_json(storage.endpoint, {"port": port, "token": storage.auth_token})
+            else:
+                server = await asyncio.start_unix_server(connector.handle, path=storage.socket,
+                                                         limit=MAX_LOCAL_REQUEST_BYTES)
+                storage.socket.chmod(0o600)
             stopped = asyncio.Event()
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, stopped.set)
-            print(json.dumps({"status": "listening", "socket": str(storage.socket)}), flush=True)
+                if os.name == "nt":
+                    signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stopped.set))
+                else:
+                    loop.add_signal_handler(sig, stopped.set)
+            address = f"127.0.0.1:{port}" if os.name == "nt" else str(storage.socket)
+            print(json.dumps({"status": "listening", "socket": address}), flush=True)
+            monitor = asyncio.create_task(connector.monitor_claude_channels())
             try:
                 async with server:
                     await stopped.wait()
             finally:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
                 await asyncio.gather(*(link.close() for link in connector.links.values()))
                 await asyncio.gather(*(adapter.close() for adapter in connector.adapters.values()))
-                storage.socket.unlink(missing_ok=True)
+                if os.name == "nt":
+                    storage.endpoint.unlink(missing_ok=True)
+                else:
+                    storage.socket.unlink(missing_ok=True)

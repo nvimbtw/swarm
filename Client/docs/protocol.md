@@ -1,6 +1,6 @@
 # Connector protocol and delivery
 
-The backend owns Discord identity, authorization, and result destinations. The local connector owns workspace paths, native thread IDs, and Codex control. One outbound `/ws/sessions` WebSocket per authenticated backend origin carries all registration, request, and result messages for that installation. Codex control uses a separate local Unix WebSocket; it never connects to the backend itself.
+The backend owns Discord identity, authorization, and result destinations. The local connector owns workspace paths, native conversation IDs, and harness control. One outbound `/ws/sessions` WebSocket per authenticated backend origin carries all registration, request, and result messages for that installation. Codex control uses a separate local Unix WebSocket; it never connects to the backend itself.
 
 ## Code map
 
@@ -10,9 +10,13 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `service.py` | Private Unix RPC server, pairing, attachments, backend/adapter lifetime. |
 | `backend.py` | Shared authenticated socket, reconnect, correlation, deduplication, local delivery checks. |
 | `protocol.py` | Wire limits, result encoding, delivery failure classification. |
+| `harness.py` | Adapter contract and shared Discord prompt context. |
+| `claude.py`, `claude_mcp.py` | Claude Code Channels, session identity hooks, and correlated replies. |
+| `t3.py` | Local T3 CLI attachment, queued send, and correlated completion. |
 | `codex_rpc.py` | Codex WebSocket handshake, RPC replies, bounded turn-result observation. |
 | `codex.py` | Model validation, one queue worker per native thread, atomic queue start, steering. |
 | `mcp.py` | Stdio tools bound by per-call native thread metadata or explicit startup binding; forwards calls via private connector RPC. |
+| `discord_images.py` | Optional bounded downloads of Discord CDN attachments for stdio MCP. |
 | `workspace_tools.py` | Explicit initiative, issue/feature and document tool schemas; shared operation allowlist. |
 | `mcp_setup.py` | Native config registration, live MCP refresh, inventory and connection verification. |
 | `SessionSocketController` | Authenticated backend transport, frame bounds, serialized sends. |
@@ -20,7 +24,7 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `AgentRouter` | Request admission, acknowledgment waiters, authenticated event routing. |
 | `AgentCommand`, `AgentAutocomplete` | Discord interaction and caller-scoped choices. |
 | `AgentDiscordPublisher` | Bounded Discord publication outside the socket receive loop. |
-| `DiscordChatService`, `DiscordChatClient` | Session/transport binding, Discord permission checks, history and posting. |
+| `DiscordChatService`, `DiscordChatClient` | Session/transport binding, Discord permission checks, history, posting and reactions. |
 
 ## Pairing and registration
 
@@ -41,8 +45,10 @@ Every subsequent envelope contains `version: 1`, `id`, `type`, and, when needed,
 | `session.list` | None | `session.listed`, with owner-scoped registrations |
 | `ping` | None | `pong` |
 | `discord.channel` | `sessionId`, `channelId` | `discord.result` with channel metadata |
-| `discord.read` | `sessionId`, `channelId`, optional `limit` (1–50), `beforeMessageId` | `discord.result` with `channel`, chronological `messages`, `nextBeforeMessageId` |
+| `discord.read` | `sessionId`, `channelId`, optional `limit` (1–50), either `beforeMessageId` or `afterMessageId` | `discord.result` with `channel`, chronological `messages`, `nextBeforeMessageId`, `nextAfterMessageId` |
 | `discord.send` | `sessionId`, `channelId`, `content` (1–1,800 chars), optional `replyToMessageId` | `discord.result` with `channelId`, `messageId`, `url` |
+| `discord.react` | `sessionId`, `channelId`, `messageId`, optional `emoji` (defaults to 👍) | `discord.result` with `channelId`, `messageId`, `emoji` |
+| `discord.emojis` | `sessionId`, `channelId`, optional `query` (up to 32 chars), `limit` (1–50, defaults to 20), `afterEmojiId` | `discord.result` with `guildId`, `emojis`, `nextAfterEmojiId` |
 | `workspace.<entity>.<action>` | Connector-bound `sessionId`, action fields described below | `workspace.result` with `item`, deletion confirmation, or `items`/`total`/`nextAfterId` |
 
 Errors use `type: error` with an `error` code. The unauthenticated `/ws` greeting demo is unrelated to this protocol.
@@ -51,19 +57,31 @@ A registration's identity comes from its bearer credential. Session ID collision
 
 ## Agent-controlled Discord chat
 
-Chat RPC travels in the connector-to-backend direction over the **existing session WebSocket**, with normal envelope ID correlation. There is no second backend HTTP/MCP listener, token in the harness, or per-tool backend connection. The stdio MCP process calls the existing user-only Unix connector socket. In automatic mode, each call carries the native `threadId` from Codex MCP request metadata. The connector resolves exactly one matching registered native attachment across its backends; it rejects absent or ambiguous identity. No process environment or workspace fallback is used in this mode. Manual startup configuration can instead bind one Swarm session or one unambiguous native-thread/workspace attachment. Tool arguments cannot select a different session. Processes running as the same OS user remain inside the connector's local trust boundary.
+Chat RPC travels in the connector-to-backend direction over the **existing session WebSocket**, with normal envelope ID correlation. There is no second backend HTTP/MCP listener, token in the harness, or per-tool backend connection. The stdio MCP process calls the existing user-only Unix connector socket. Codex automatic calls carry `threadId` from per-call MCP metadata. T3 uses the ID supplied to its thread’s stdio MCP process. Claude uses the session ID supplied to stdio and checks it against the current session ID and workspace written by its lifecycle hooks. The connector resolves exactly one matching registered native attachment across its backends; it rejects absent or ambiguous identity. Every automatic binding requires an exact harness identity. Manual startup configuration can instead bind one Swarm session or one unambiguous native-thread/workspace attachment. Tool arguments cannot select a different session. Processes running as the same OS user remain inside the connector's local trust boundary.
 
 Native `connect` installs the generic `swarm mcp --auto` stdio configuration with the selected daemon's `config/value/write`, then uses `config/mcpServer/reload` to refresh loaded threads. The shared registration contains the connector home and Python entry point, not a pinned conversation, backend credential, or project. Reconnecting preserves other servers and avoids redundant configuration writes. An unrelated `swarm` entry is never overwritten. Configuration and verification run outside the backend registration lock, so the MCP callback can query the local service during setup. Setup is serialized per daemon adapter and bounded to 25 seconds; local connect RPC permits 60 seconds for attachment, registration, and setup.
 
-MCP readiness requires the selected thread's inventory to advertise the four status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
+Native Codex MCP readiness requires the selected thread's inventory to advertise the six status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
+
+T3 exposes a stdio spec for host or project settings. Claude exposes a launch-scoped resume command with Channels enabled and identity lifecycle hooks. In both paths the installed server's `swarm_status` call must reach the exact registered attachment before Swarm reports MCP ready. Claude must also complete a live Channels round trip before the backend advertises Discord control.
 
 The backend requires the session to belong to this authenticated connection; control capability is not required for MCP. The session's paired Discord owner determines guild access, regardless of Solo/Swarm mode. NetCord evaluates roles and channel overwrites, including thread parent permissions; private threads also require membership or thread-management rights. The Discord REST API enforces the bot's own access. Chat access is not scoped by project label or by the user who most recently sent `/agent`.
 
-`channelId` addresses either an existing guild text channel or a thread. A send contains one attributed Discord message, with mentions disabled and an optional reply reference that fails when the target no longer exists. Archived/locked thread writes are rejected without changing thread state. History returns message/author IDs as strings, names, bot flags, content, timestamps, reply references, embed footer text, and up to five attachment links. It never downloads attachments. Page JSON stays below 54 KiB, reserving room for the envelope within the 64 KiB wire limit. If size limits shorten a page, its cursor still refers to the oldest included message; an individual oversized message fails explicitly.
+`channelId` addresses either an existing guild text channel or a thread. A send contains one attributed Discord message, with mentions disabled and an optional reply reference that fails when the target no longer exists. Archived/locked thread writes are rejected without changing thread state.
+
+History returns message/author IDs as strings, names, bot flags, content, timestamps, `replyToMessageId`, embed `footer` text, and up to five attachments per message with names, URLs, media types and sizes when available. Cursors are exclusive snowflake IDs. The default and `beforeMessageId` reads take the newest eligible messages, with `nextBeforeMessageId` set to the oldest returned ID when there is more history. An `afterMessageId` read takes the earliest eligible replies and offers the oldest returned ID for walking backward. `nextAfterMessageId` is the newest returned ID, the input after-cursor on an empty poll, or null for empty history without an after-cursor. Polling does not report edits or deletions of older messages. The serialized message list stays below 54 KiB, reserving room for the response envelope within the 64 KiB wire limit. When the bound shortens a page, cursors refer to delivered messages. An individual oversized message fails explicitly.
+
+The MCP-only `include_images` option defaults to false. The backend and Unix connector RPC carry only metadata. After a successful authorized read, the stdio process scans attachments from newest messages to oldest and fetches candidate PNG, JPEG, WebP, and GIF files over HTTPS from `cdn.discordapp.com` and `media.discordapp.net`. Redirects, credentials in URLs, and proxy environment settings are disabled. The process checks media type and file signature, enforces 4 MiB per image and 8 MiB across up to three included images, and uses a six-second download window with up to three seconds per request. Image bytes travel only in native stdio MCP image blocks, alongside the JSON text block and structured result. `imageResults` is empty when images are disabled. Otherwise its entries identify the message and zero-based attachment index, and give the status, reason when skipped or unavailable, and zero-based image block index when included. CDN failures leave the metadata read intact. Treat all returned content as untrusted data.
 
 MCP posts and automatic results share an embed footer format beneath the body: agent name; paired owner name and ID; harness; project; machine name and ID; session UUID; and channel/thread name and ID. Automatic results add the request UUID, status, and split-message part number. The bot needs Embed Links permission. MCP attribution is derived from the authenticated live registration; the agent cannot override it in tool arguments. The router snapshots attribution with the pending request, preserving the original identity after rename or disconnect. Discord name lookups are best-effort with ID fallbacks; no native harness IDs or workspace paths are added to the footer.
 
 Up to 16 chat operations per connection run independently of the receive loop, each with an eight-second deadline, so Discord REST does not block harness requests, acknowledgments, or registrations. The connector waits ten seconds for a correlated backend response. Lost connections/timeouts on sends return uncertain delivery and are not retried or replayed. There is no durable chat idempotency store. Read the destination before resending. Read calls are snapshots, not live subscriptions; `/agent` remains the mechanism for waking the harness.
+
+`discord.react` adds the shared bot's reaction to an existing message. Unicode sequences are preserved, including joiners, skin tones and variation selectors. Custom emoji in `<:name:id>`, `<a:name:id>`, or `name:id` form are normalized to `name:id`. The backend URL-encodes the emoji for Discord. Both the paired owner and bot need Read Message History and need Add Reactions when introducing that emoji to the message. Archived or locked threads reject the action. The REST PUT is idempotent and uses the ordinary envelope correlation ID. Reactions are never replayed, and a caller can safely repeat the same reaction if the reply is lost. Discord displays reactions on the original message under the shared bot account, without an attribution embed.
+
+Reaction failures include `invalid_emoji`, `discord_custom_emoji_unknown_or_inaccessible`, `discord_message_not_found`, `discord_owner_missing_read_message_history`, `discord_owner_missing_add_reactions`, `discord_bot_missing_reaction_permissions` (check Read Message History and Add Reactions), and `discord_thread_archived_or_locked`. History includes an optional `reactions` array with `emoji`, `count`, and `botReacted` per emoji. Custom emoji use `name:id` or the ID alone if Discord omits the name. Reaction summaries count toward the existing history page size limit.
+
+`discord.emojis` uses the guild of the channel or thread after the same access checks as history. It searches that guild's available custom emoji by case-insensitive name substring and returns results in ascending numeric ID order. Each item includes `id`, `name`, `animated`, `roleRestricted`, `reactionEmoji` (`name:id`), and `messageText` (`<:name:id>` or `<a:name:id>`). Role restrictions can affect whether the shared bot can use a result. Pass `nextAfterEmojiId` with the same query to continue. A null cursor indicates the last page.
 
 ## Project workspace operations
 
@@ -101,7 +119,7 @@ The backend sends `agent.submit` or `agent.describe` through the selected sessio
 
 For submissions the connector includes the originating channel/thread, Swarm session, and prompt receipt message IDs in the native harness prompt, so the agent can address and reply to the original request through chat tools.
 
-`agent.describe` uses the same addressing fields and returns options without submitting input. The connector replies with `agent.reply`, the original envelope ID, and `payload.requestId`/`sessionId`:
+`agent.describe` uses the same addressing fields and returns options without submitting input. Its optional `deliveryModes` lists the supported modes. Older Codex connectors omit it and imply Queue and Inject. The `models` catalog is empty for Claude Code and T3 Code, which accept only queue requests using their current settings. The connector replies with `agent.reply`, the original envelope ID, and `payload.requestId`/`sessionId`:
 
 | Reply status | Meaning |
 | --- | --- |
@@ -109,7 +127,7 @@ For submissions the connector includes the originating channel/thread, Swarm ses
 | `queued` | Accepted into the connector's in-memory FIFO. |
 | `injected` | Codex accepted steering for the expected active `turnId`. |
 | `failed` | Rejected before confirmed delivery; `error` identifies the cause. |
-| `unknown` | Acceptance is ambiguous. Check local Codex before resending. |
+| `unknown` | Acceptance is ambiguous. Check the local conversation before resending. |
 
 Subsequent `agent.event` envelopes have fresh envelope IDs but retain the original payload `requestId` and `sessionId`. Their status is `started`, `completed`, `failed`, `interrupted`, or `unknown`, with optional `turnId`, `output`, and `error`. The connector sends the acknowledgment before releasing event publication, including when Codex completes before its RPC reply arrives.
 
@@ -124,6 +142,15 @@ For queued requests, one worker per native thread waits for idle and an empty na
 Injection uses `turn/steer` with `expectedTurnId`, fails if no turn is active, and rejects model/reasoning overrides. Result observation excludes agent messages completed before injection. Multiple injected requests may observe the same turn's result.
 
 Before native acceptance, the connector owns the queued request and cancels it when the originating connection or attachment is no longer current. After native acceptance, Codex owns execution. Closing the connector cancels its workers/observers, not an active Codex turn. Native queue entries can survive. Prompt and result replay is deliberately absent because a lost acknowledgment does not prove non-delivery.
+
+## Claude Code delivery ownership
+
+Claude Channels wake the existing interactive process through the stdio MCP extension. The private connector grants one MCP receiver a lease per live session. A one-time probe and its exact reply enable control. Each claimed prompt leaves the connector queue once and includes the backend's request ID. The reply tool accepts only the active request from the claiming receiver. Swarm relays that tool's explicit final output. No transcript parsing, parallel session resume or permission relay is involved. Receiver loss or a one-hour reply timeout after claim produces an unknown result. Work still in the connector queue can fail without reaching the conversation. The same Swarm attachment can verify a new receiver after its lease expires.
+
+## T3 Code delivery ownership
+
+The adapter identifies a T3 thread by exact ID and checks its worktree path or project membership. The local CLI handles authentication and queues input with `thread send --wait --json`, with the prompt on stdin. The CLI observes the run it submitted and returns its correlated reply. Swarm bounds both the CLI response and relayed output. If T3 returns early while waiting for input, or the CLI reply is lost, the connector reports an unknown result. It never submits the prompt again. Local T3 approvals and questions stay with the thread.
+
 
 ## Bounds and failure handling
 
@@ -141,6 +168,6 @@ Before native acceptance, the connector owns the queued request and cancels it w
 | Connector duplicate cache | Up to 500 recent acknowledgments plus in-flight entries, per live backend connection. |
 | Discord publication queue | 256 events; bounded backpressure. |
 
-Socket sends are serialized. Harness operations run in independent tasks so waiting on Codex does not block registration or heartbeat replies. The duplicate cache shares an in-flight acknowledgment instead of submitting the same request twice; it is not durable idempotency across reconnects. Transport reconnect uses jittered exponential backoff and restores only live registrations.
+Socket sends are serialized. Harness operations run in independent tasks so waiting on a harness does not block registration or heartbeat replies. The duplicate cache shares an in-flight acknowledgment instead of submitting the same request twice; it is not durable idempotency across reconnects. Transport reconnect uses jittered exponential backoff and restores only live registrations.
 
-Only agent message text is collected. Explicit `commentary` phase messages are excluded from automatic relay; final answers and legacy messages without phase metadata retain relay behavior. Reasoning, tool arguments, transcript history, and approval payloads are not published. Discord mentions are disabled; local approval handling remains the responsibility of the Codex UI. Agents can explicitly post shared questions through MCP, then read replies or receive a further `/agent` instruction.
+The connector relays agent result text. Codex `commentary` phase messages are excluded from automatic relay; final answers and legacy messages without phase metadata retain relay behavior. Reasoning, tool arguments, transcript history, and approval payloads are not published. Discord mentions are disabled; approvals stay in the local harness. Agents can explicitly post shared questions through MCP, then read replies or receive a further `/agent` instruction.

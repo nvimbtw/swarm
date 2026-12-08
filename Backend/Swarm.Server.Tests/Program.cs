@@ -94,6 +94,7 @@ Console.WriteLine("Discovered Discord commands: " + string.Join(", ", commandNam
 Check(commandNames.Contains("ping"), "Ping command must be discoverable");
 Check(commandNames.Contains("swarm-pair"), "Pairing command must be discoverable");
 Check(commandNames.Contains("agent"), "Agent command must be discoverable");
+Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -153,6 +154,9 @@ await registry.RegisterAsync(connectionA, identity, controlled with { Mode = "sw
 Check(registry.Available("stranger").Length == 1, "Swarm allows other Discord users");
 await registry.RegisterAsync(connectionA, identity, controlled with { Control = false });
 Check(registry.Available("owner").Length == 0, "Metadata-only registrations are not controllable");
+Check(await registry.RemoveOwnedAsync("stranger", controlled.SessionId) is null, "Another Discord user cannot disconnect an owned session");
+Check((await registry.RemoveOwnedAsync("owner", controlled.SessionId))?.SessionId == controlled.SessionId, "Owner can disconnect their own session");
+Check(registry.FindAvailable("owner", controlled.SessionId) is null, "Disconnected session is removed from availability");
 
 // Correlation binds replies to both the selected session and its authenticated transport.
 var sink = new TestAgentSink();
@@ -200,11 +204,27 @@ bool foreignChatRejected = false;
 try { await chat.ExecuteAsync(connectionB, "discord.send", new(controlled.SessionId, "123", "forged"), default); }
 catch (ChatException error) { foreignChatRejected = error.Message == "session_unavailable_or_not_allowed"; }
 Check(foreignChatRejected && discord.Sent.IsEmpty, "Chat rejects another connection's session before accessing Discord");
+foreach (var (before, after, expectedError) in new[] {
+    ("3", "2", "invalid_request"), (null, "0", "invalid_discord_id"),
+    (null, "18446744073709551616", "invalid_discord_id") })
+{
+    bool rejected = false;
+    try { await chat.ExecuteAsync(connectionA, "discord.read",
+        new(controlled.SessionId, "456", BeforeMessageId: before, AfterMessageId: after), default); }
+    catch (ChatException error) { rejected = error.Message == expectedError; }
+    Check(rejected, "Chat service must reject conflicting or invalid cursors");
+}
 await chat.ExecuteAsync(connectionA, "discord.send", new(controlled.SessionId, "456", "shared update", "42"), default);
 Check(discord.Sent.Single().Attribution.SessionId == controlled.SessionId &&
     discord.Sent.Single().Attribution.OwnerId == identity.OwnerId && discord.Sent.Single().Content == "shared update",
     "Chat attribution comes from the server's session and is separate from the message body");
 Check(discord.Sent.Single().ReplyTo == "42" && discord.Sent.Single().ChannelId == "456", "Thread reply retains destination and reference");
+bool foreignReactionRejected = false;
+try { await chat.ExecuteAsync(connectionB, "discord.react", new(controlled.SessionId, "456", MessageId: "5"), default); }
+catch (ChatException error) { foreignReactionRejected = error.Message == "session_unavailable_or_not_allowed"; }
+Check(foreignReactionRejected, "Reactions reject another connection's session");
+var reacted = await chat.ExecuteAsync(connectionA, "discord.react", new(controlled.SessionId, "456", MessageId: "5"), default);
+Check(reacted is ChatReacted { ChannelId: "456", MessageId: "5", Emoji: "👍" }, "Reactions default to thumbs up");
 Console.WriteLine("Pairing and session ownership checks passed.");
 await DiscordChatClientChecks.RunAsync();
 await WorkspaceChecks.RunAsync();

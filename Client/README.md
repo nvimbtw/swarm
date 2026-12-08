@@ -1,8 +1,8 @@
 # Swarm connector
 
-One local service connects multiple harness sessions to the backend through one authenticated WebSocket per backend origin. Discord `/agent` routes prompts through that connection to existing Codex daemon sessions and returns their results to the originating channel.
+One local service connects multiple harness sessions to the backend through one authenticated WebSocket per backend origin. Discord `/agent` routes prompts through that connection to existing Codex CLI, Claude Code, and T3 Code conversations and returns their results to the originating channel.
 
-The connector runs on Linux/macOS. Session-bound MCP tools manage project work and documents, read Discord history, and post updates through the same backend WebSocket. Other harness control adapters, Windows support, and automatic conversation-close detection are not implemented.
+The connector runs on Linux and macOS. Session-bound MCP tools manage project work and documents, read Discord history, and post updates through the same backend WebSocket. Disconnect explicitly when you finish with an attachment.
 
 ## Install and pair
 
@@ -30,32 +30,41 @@ Client/.venv/bin/swarm pair-complete --backend http://localhost:5142
 
 Pairing expires after five minutes and allows five incorrect attempts. Remote backend origins require HTTPS; HTTP is accepted only for loopback addresses.
 
-## Connect an existing Codex conversation
+## Connect an existing conversation
 
-Register the [connection skill](../skills/swarm-connect/SKILL.md) once for this OS user:
+Install the [connection skill](../skills/swarm-connect/SKILL.md) on the machine that runs the agent. Use the applicable path and check for an existing entry before symlinking.
 
 ```bash
-mkdir -p ~/.agents/skills
+mkdir -p ~/.agents/skills ~/.claude/skills
 ln -s /absolute/path/to/Swarm/skills/swarm-connect ~/.agents/skills/swarm-connect
+ln -s /absolute/path/to/Swarm/skills/swarm-connect ~/.claude/skills/swarm-connect
 ```
 
-Check an existing destination before creating the symlink. In native Codex CLI, invoke `$swarm-connect` or select it under `/skills`. The link keeps the skill current with this checkout. See [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills).
+- **Codex CLI** loads user skills from `~/.agents/skills`. Invoke `$swarm-connect` or select it under `/skills`. [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
+- **Claude Code** loads user skills from `~/.claude/skills` or `$CLAUDE_CONFIG_DIR/skills` for a custom profile. Invoke `/swarm-connect`. [Claude skills](https://code.claude.com/docs/en/skills)
+- **T3 Code** uses its selected provider's skill discovery. Install the applicable symlink in the environment hosting the provider, including its configured profile if different. Pick the skill with `$` in T3 or ask the agent to read the installed skill directly if its picker has a stale inventory. [T3's Claude provider](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-claude.md)
 
-The manual equivalent is:
+The CLI detects the current conversation in this order.
+
+| Harness | Identity | Discord delivery | MCP |
+| --- | --- | --- | --- |
+| T3 Code | `T3CODE_THREAD_ID` | Queue and correlate final output with the local T3 CLI | T3 stdio configuration, then verify in the thread |
+| Claude Code | `CLAUDE_CODE_SESSION_ID` | Queue via Claude Channels and relay the final reply tool result | Resume with the generated MCP/channel configuration, then verify in the session |
+| Codex CLI | `CODEX_THREAD_ID` | Queue, active-turn inject, model and reasoning selection | Auto-install, live reload and verification |
+
+From inside the conversation:
 
 ```bash
-swarm connect --backend http://localhost:5142 --project swarm \
-  --name backend-codex --harness codex --workspace /absolute/project \
-  --harness-session-id <actual-codex-thread-uuid> --mode solo
+swarm connect --backend http://localhost:5142 --project swarm --workspace "$PWD" --mode solo
 ```
 
-Use the installed `Client/.venv/bin/swarm` path if `swarm` is not on `PATH`. When invoked inside the existing conversation, `connect` can use its `CODEX_THREAD_ID` environment variable instead of the explicit ID. Never infer a thread ID from a directory or display name.
+Use the installed `Client/.venv/bin/swarm` path if needed. From a separate shell, pass `--harness codex|claude|t3` and the exact `--harness-session-id`. Use the conversation's workspace. The connector checks the declared workspace with the harness. A directory can confirm a known attachment but cannot select its conversation. `--registration-only` skips control and hides the attachment from Discord. Unknown harness labels are metadata-only by default.
 
-Codex control is enabled by default. The connector verifies that the thread is already live on the selected daemon, accepts direct input, matches the workspace, and supports the native queue API. It does not launch or transfer a conversation. An unavailable control interface returns an error; metadata-only registration requires explicit `--registration-only`. Other harness types default to metadata.
+Native Codex requires a live thread on the daemon and the `thread/queue/*` and `thread/settings/update` APIs. The default socket is `$CODEX_HOME/app-server-control/app-server-control.sock` (`CODEX_HOME` defaults to `~/.codex`). Pass `--codex-socket /absolute/control.sock` for a custom daemon.
 
-The daemon must expose its Unix WebSocket control socket and `thread/queue/*` and `thread/settings/update` APIs. The default socket is `$CODEX_HOME/app-server-control/app-server-control.sock` (`CODEX_HOME` defaults to `~/.codex`); use `--codex-socket /absolute/control.sock` for a custom daemon. T3-managed conversations require a separate adapter.
+T3 requires the host CLI with `thread show --json` and `thread send --wait --json` (verified read-only with v0.1.14-nightly.20261130.5479). The connector resolves the executable from `T3CODE_CLI_PATH`, `PATH`, or `~/.t3/bin/t3` and passes `T3CODE_HOME` as `--base-dir` when set. The CLI authenticates to the running local T3 server. It queues behind active work and preserves the thread's selected provider and settings. If the CLI returns while waiting for local input, Swarm reports an unconfirmed result and directs the user to T3. It does not collect a later result from that run. Other queued requests can still be submitted.
 
-A fully usable native connection returns `status: registered`, `delivery.ready: true`, and `mcp.ready: true`. Reconnecting the same native thread/workspace/project reuses its Swarm session ID. `connect` saves backend, project, and mode preferences under the workspace's `.swarm/config.json`.
+For T3, MCP readiness records the last successful verification in that thread. A fully ready attachment returns `status: registered`, `delivery.ready: true`, and `mcp.ready: true`. An unfinished controlled setup may return nonzero with a registered attachment and follow-up instructions. Reconnecting the same conversation/workspace/project reuses its Swarm session ID. `connect` saves backend, project, and mode preferences under `.swarm/config.json`.
 
 ## Use from Discord
 
@@ -70,15 +79,15 @@ A fully usable native connection returns `status: registered`, `delivery.ready: 
 | `session` | Shows controllable sessions the caller may use, labelled by name, harness, machine, and project. |
 | `prompt` | Required; up to 4,000 characters. |
 | `model`, `reasoning` | Optional; choices come from that daemon. Explicit changes persist for subsequent Codex turns. |
-| `delivery` | Defaults to Queue. Inject steers the current active turn and rejects model/reasoning changes. |
+| `delivery` | Defaults to Queue. The picker offers Inject only for native Codex, where it steers the current active turn and rejects model/reasoning changes. |
 
 Solo permits only the paired Discord owner. Swarm permits any Discord user able to invoke the bot; there is no project-membership or guild scoping yet. Choose Swarm only when that sharing is intended.
 
 `/agent` creates a public receipt containing the full prompt and selected agent before delivery. Results reply to that receipt and include an “In response to” excerpt, so the conversation stays understandable even if the receipt is later deleted. The receipt ID is also included in the native prompt for explicit MCP replies.
 
-`queued` means the local connector accepted the request, not that Codex has started. Requests wait for current work and native queued input to finish. Completion, failure, interruption, or uncertain delivery is posted to the originating channel with the request UUID. Injected requests share the active turn's result and receive output completed after injection. When the native CLI consumes a queued prompt before Swarm starts it, the connector adopts the turn using the exact request/client ID instead of reporting a false delivery failure. Genuine uncertainty still requires checking local Codex before resending. During a rolling backend upgrade, successful responses without a prompt receipt carry a quoted prompt excerpt in the message body.
+`queued` means the connector accepted the request. The turn may still be waiting to start. Requests wait for current work and native queued input to finish. Completion, failure, interruption, or uncertain delivery is posted to the originating channel with the request UUID. Injected requests share the active turn's result and receive output completed after injection. When the native CLI consumes a queued prompt before Swarm starts it, the connector adopts the turn using the exact request/client ID instead of reporting a false delivery failure. Genuine uncertainty still requires checking local Codex before resending. During a rolling backend upgrade, successful responses without a prompt receipt carry a quoted prompt excerpt in the message body.
 
-Final agent text is relayed automatically; messages explicitly marked `commentary` stay local. Older daemon messages without phase metadata retain the previous relay behavior. Approvals stay in the local Codex UI. Output is bounded to 16,000 characters, may shrink further to fit the wire limit, and is split into Discord-sized messages with mentions disabled. Model catalogs describe capabilities; they do not guarantee account entitlement.
+Codex and T3 relay the final assistant text. Claude Code relays the text submitted through `swarm_channel_reply`. Codex messages explicitly marked `commentary` stay local. Older daemon messages without phase metadata retain the previous relay behavior. Approvals stay in the local harness. Output is bounded to 16,000 characters, may shrink further to fit the wire limit, and is split into Discord-sized messages with mentions disabled. Model catalogs describe capabilities; they do not guarantee account entitlement.
 
 ## Give the harness Discord MCP tools
 
@@ -93,7 +102,21 @@ A successful result includes `mcp.ready: true`. No extra pairing code, user conf
 
 The automatic server uses `swarm mcp --auto`: Codex supplies `_meta.threadId` on each tool call. The local connector selects exactly one matching native attachment across its backends. Missing identity, multiple matching registrations, and disconnected attachments fail explicitly; the server never guesses from the workspace or last connected agent. This keeps multiple conversations in one workspace separate. Disconnecting a registration immediately removes its chat and workspace tool access; the shared MCP configuration can stay installed for later connections.
 
-For metadata-only attachments or another harness, **manual stdio setup** is still available with an explicit binding. Replace the paths, backend, and Swarm session ID returned by `connect`:
+### Claude Code Channels
+
+1. Attach from the current conversation. `connect` returns the exact `mcp.resume_command`. This passes Swarm's MCP configuration and identity hooks for this launch and leaves persistent Claude configuration alone.
+2. Exit the original interactive Claude Code instance. In the same workspace and profile, run that command and accept the development channel in the Claude UI. The custom Channels interface is a research preview and may be unavailable under your sign-in or organization policy.
+3. In the resumed conversation, call `swarm_status`. A successful call verifies MCP. The tool also starts a local Swarm probe delivered via Channels. Let Claude call `swarm_channel_reply` with that probe's request ID and empty output. This promotes the attachment to Discord control. Retry `connect` or check `swarm status` to confirm.
+
+Claude Code queues one outstanding Swarm channel event at a time. The agent must call `swarm_channel_reply` with the request ID and shareable final result. If it omits that call, Swarm reports an unknown result after the reply timeout or receiver loss. Approvals remain local. The startup/exit hooks bind the MCP process to Claude's live session identity and workspace, including invalidating an old process after `/clear`. Use the generated command again when resuming later. Swarm never runs `claude -p --resume` in parallel against the live session. [Claude Code Channels](https://code.claude.com/docs/en/channels-reference)
+
+### T3 Code MCP
+
+`connect` returns `mcp.server_config` with the exact stdio command and args. Add it under the name `swarm` in T3's MCP server settings. The connection skill can use `t3_mcp_servers_read` and `t3_mcp_server_update` where available. Preserve any different existing entry. Then call `swarm_status` inside the attached thread. If the provider doesn't pick up the configuration, restart its session for the same T3 thread and call the tool again.
+
+T3's stdio server must receive the thread's `T3CODE_THREAD_ID` from the provider. A missing identity fails closed. For Codex this requires a T3 version with per-thread stdio environment injection. Claude Code uses the T3 provider's agent environment. `mcp.ready` becomes true only after a successful call from the thread with the installed configuration. Never put a thread ID in a shared server's environment manually. [T3 Codex stdio identity support](https://github.com/pingdotgg/t3code/pull/39414)
+
+For metadata-only attachments or a harness with a conversation-scoped MCP configuration, **manual stdio setup** is still available with an explicit binding. Replace the paths, backend, and Swarm session ID returned by `connect`:
 
 ```json
 {
@@ -118,14 +141,24 @@ Instead of `--session`, use `--harness-session-id <native-thread-id>` plus `--wo
 | --- | --- |
 | `swarm_status()` | Verify the calling attachment and backend connection without posting to Discord. |
 | `discord_get_channel(channel_id)` | Inspect the destination, including whether it is a thread and its parent channel. |
-| `discord_read_messages(channel_id, limit=20, before_message_id=None)` | Read up to 50 messages, oldest first, with author IDs, timestamps, reply IDs, and attachment links. Use `nextBeforeMessageId` to read older history. |
+| `discord_read_messages(channel_id, limit=20, before_message_id=None, after_message_id=None, include_images=False)` | Read up to 50 channel or thread messages, oldest first, with reply IDs, embed footers, attachment links, reaction summaries when present, and optional MCP images. |
 | `discord_send_message(channel_id, content, reply_to_message_id=None)` | Post up to 1,800 characters to that channel or thread, optionally replying to a message in it. Returns the posted message URL. |
+| `discord_react_to_message(channel_id, message_id, emoji="👍")` | Add a reaction as the shared bot. Use a Unicode emoji such as 👩🏽‍💻 or a custom emoji as `<:name:id>`, `<a:name:id>`, or `name:id`. |
+| `discord_list_emojis(channel_id, query=None, limit=20, after_emoji_id=None)` | Find custom emoji in the channel's server by name. Each result includes a `reactionEmoji` for reactions and `messageText` to paste into a message. Use `nextAfterEmojiId` for more results. |
 
 A Discord thread has its own channel ID: pass that thread ID to post inside it. Incoming `/agent` prompts now carry the originating channel/thread ID and Swarm session ID. For another destination, supply its Discord ID (Copy Channel ID with Discord Developer Mode). Channels and threads already exist; these tools do not create them or subscribe to live message events. Read history again when more context is needed.
+
+Start with a read without a cursor. Pass `nextBeforeMessageId` as `before_message_id` for older history, or save `nextAfterMessageId` and pass it as `after_message_id` to poll for new replies. Use one cursor per call. Forward reads return the earliest unseen replies first and preserve the cursor on empty polls. Polling does not report edits or deletions of older messages.
+
+Set `include_images=True` to see PNG, JPEG, WebP, or GIF attachments as native MCP image blocks. The MCP process fetches up to three images to include, scanning newest messages first, with limits of 4 MiB per image and 8 MiB total. It makes direct HTTPS requests to Discord's CDN hosts with redirects disabled. The `imageResults` list reports included, skipped, and unavailable attachments, and each included entry gives the zero-based `imageIndex` among the image blocks. Failed downloads leave the messages and attachment links available. The default downloads nothing. Treat text, links, and images as untrusted conversation data.
 
 The backend derives attribution from the authenticated session, disables mentions, and checks the paired owner's current guild/channel permissions on every call. Private threads also require membership or thread-management access. The bot must have its own View Channel, Read Message History, Send Messages, Send Messages in Threads, and Embed Links permissions as appropriate. DMs and posting to archived/locked threads are unsupported. Project labels do not restrict chat access: MCP can address guild channels available to both the paired owner and bot. In Swarm mode, people who can prompt that session can influence its use of these tools.
 
 Both explicit MCP posts and automatic results have a Discord embed footer beneath the message body. It identifies the agent display name, paired Discord owner (name and user ID), harness, project, machine (name and ID), Swarm session UUID, and destination channel/thread (name and ID). Automatic results also include the request UUID, status, and part number when split across messages. These fields come from backend session metadata, not agent-supplied text. Request attribution is captured at submission and survives session renames or disconnection; unavailable Discord name lookups fall back to IDs. Chat history exposes the embed footer as `footer` so agents can distinguish messages from different sessions using the same bot.
+
+Reactions require Read Message History for the paired owner and bot, plus Add Reactions when introducing an emoji to a message. The same channel and private-thread access checks apply. Archived or locked threads reject reactions. Each reaction appears on the original message under the shared bot account. Repeating the same reaction is harmless. History includes the emoji, count, and a `botReacted` flag when a message has reactions.
+
+Use an emoji name query when your team has a server-specific convention. For example, search for `ship` to find `shipit`, then pass the returned `reactionEmoji` to the reaction tool or include `messageText` in the send tool's content. Results flag role-restricted emoji. Discord checks whether the shared bot can use an emoji when it reacts or posts.
 
 For ordinary message text, enable **Message Content Intent** under the application's **Bot → Privileged Gateway Intents** settings in the Discord Developer Portal (and obtain approval if Discord requires it). History tools use REST: Discord's application-level access controls whether REST returns human message content, independently of the intents requested by the Gateway connection. Without that access, human content and attachment fields can be empty while authors, timestamps, and the bot's own message text remain visible. After saving the portal setting, retry the history read; no MCP or harness restart is needed. The separate backend flag `Discord__ReadMessageContent=true` requests message content for Gateway events on backend startup; it does not grant REST access. See [Discord's HTTP and message content restrictions](https://docs.discord.com/developers/events/gateway#http-restrictions).
 
@@ -150,9 +183,9 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 | `codex_session_not_loaded_on_daemon` | Connect the actual live conversation on the correct daemon; do not resume its history in another process. |
 | `codex_unavailable_check_daemon_socket` | Check the daemon and its socket path. The control socket requires a WebSocket handshake. |
 | Updated code seems unchanged | Check the running version. Restart the connector and reattach its sessions when no active work will be disturbed; editing files does not reload Python. |
-| `unknown` delivery or connection lost | Check local Codex before resending. Accepted work may still be running. |
+| `unknown` delivery or connection lost | Check the local conversation before resending. Accepted work may still be running. |
 
-Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by Codex can continue. Connector restarts discard local attachments and waiting requests but retain credentials. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
+Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by the harness can continue. Connector restarts discard local attachments and waiting requests but retain credentials. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
 
 ## Manage initiatives, issues/features and documents
 
@@ -172,7 +205,7 @@ These tools always use the attached session's project and paired owner. They can
 
 Workspace writes do not post to Discord. `workspace_delivery_unknown_read_before_retry` means a write may have committed before its response was lost: inspect the current list/item before considering another write. No mutation is retried automatically. Completed work goes to verification; close it only after the user agrees.
 
-After updating the connector to 0.5.0, restart the shared service when it will not disrupt active work, reattach sessions, and let native connect reload/verify the expanded MCP inventory. No new pairing is required for an ordinary backend restart using the same database.
+After updating the connector, restart the shared service when it will not disrupt active work and reattach sessions to verify their MCP inventory. No new pairing is required for an ordinary backend restart using the same database.
 
 ## Local state
 
@@ -195,6 +228,6 @@ dotnet run --project Backend/Swarm.Server.Tests
 Client/.venv/bin/python -m unittest discover -s Client/tests -v
 ```
 
-The tests exercise the real ASP.NET controllers, shared connector, and stdio MCP process using a Unix-socket WebSocket Codex fixture, without Discord credentials or inference calls. They cover ownership, multiplexing, queue/inject races, duplicate requests, reconnect, cancellation, correlated results, chat history, channel/thread replies, and uncertain send handling. Discord REST checks use a fake HTTP handler to verify permission denials, private-thread membership, reply references, mentions, and history ordering. Test-only Discord endpoints are absent from production.
+The tests exercise the real ASP.NET controllers, shared connector, and stdio MCP process using a Unix-socket WebSocket Codex fixture, a T3 CLI fixture and a Claude Channels protocol fixture, without Discord credentials or inference calls. They cover ownership, multiplexing, queue/inject races, duplicate requests, reconnect, cancellation, correlated results, chat history, channel/thread replies, and uncertain send handling. Discord REST checks use a fake HTTP handler to verify permission denials, private-thread membership, reply references, mentions, and history ordering. Test-only Discord endpoints are absent from production.
 
 Live transport checks used Codex daemon 0.167.0. Discord-to-Codex prompting was also confirmed manually. Real account access and local approval interaction still depend on the user's Codex configuration.

@@ -38,6 +38,21 @@ public sealed class SessionRegistry(SessionRepository data)
         return removed;
     }
 
+    public async Task<RegisteredSession?> RemoveOwnedAsync(string ownerId, Guid sessionId, CancellationToken ct = default)
+    {
+        RegisteredSession? removed = null;
+        lock (_gate)
+        {
+            if (_sessions.TryGetValue(sessionId, out var session) && session.Identity.OwnerId == ownerId)
+            {
+                _sessions.Remove(sessionId);
+                removed = session;
+            }
+        }
+        if (removed is not null) await data.SetSessionStateAsync(sessionId, "disconnected", ct);
+        return removed;
+    }
+
     public async Task DisconnectAsync(Guid connectionId, CancellationToken ct = default)
     {
         Guid[] ids;
@@ -50,7 +65,7 @@ public sealed class SessionRegistry(SessionRepository data)
     }
 
     public static bool CanUse(RegisteredSession session, string userId) =>
-        session.Control && session.Harness == "codex" &&
+        session.Control && session.Harness is ("codex" or "claude" or "t3") &&
         (session.Identity.OwnerId == userId || session.Mode == "swarm");
 
     public RegisteredSession? FindAvailable(string userId, Guid sessionId)

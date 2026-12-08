@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 
+from swarm_client.claude import session_hook
 from swarm_client.cli import rpc
+from swarm_client.harness import IDENTITY_ENV
 from swarm_client.storage import backend_origin
 from swarm_client.backend import BackendError, BackendLink
 from swarm_client.service import Connector
@@ -118,6 +120,17 @@ class SessionToolRequestTests(unittest.IsolatedAsyncioTestCase):
         link.request.assert_awaited_once_with("discord.send", {
             "channelId": "123", "content": "result", "sessionId": "one"})
 
+    async def test_reaction_fields_cannot_override_identity_or_add_a_replay_id(self):
+        link = SimpleNamespace(sessions={"one": {"state": "registered", "registration": {"sessionId": "one"}}},
+            request=AsyncMock(side_effect=BackendError("connection_lost")))
+        connector = Connector(None, None)
+        with self.assertRaisesRegex(BackendError, "^connection_lost$"):
+            await connector.session_tool(link, {"session_id": "one", "kind": "discord.react",
+                "channelId": "123", "messageId": "5", "emoji": "👩🏽‍💻",
+                "sessionId": "forged", "ownerId": "another", "requestId": "replay"})
+        link.request.assert_awaited_once_with("discord.react", {
+            "channelId": "123", "messageId": "5", "emoji": "👩🏽‍💻", "sessionId": "one"})
+
     async def test_workspace_fields_cannot_override_session_project_or_author(self):
         link = SimpleNamespace(sessions={"one": {"state": "registered", "registration": {"sessionId": "one"}}},
             request=AsyncMock(return_value={"payload": {"item": {"id": 1}}}))
@@ -155,7 +168,8 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.origin = (await asyncio.wait_for(self.backend.stdout.readline(), 15)).decode().strip()
         self.assertTrue(self.origin.startswith("http://127.0.0.1:"), self.origin)
         self.daemon = await CodexDaemon(Path(self.temp.name)).start()
-        environment = {**os.environ, "CODEX_HOME": self.temp.name}
+        self.environment = {key: value for key, value in os.environ.items() if key not in IDENTITY_ENV.values()}
+        environment = {**self.environment, "CODEX_HOME": self.temp.name}
         self.service = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "swarm_client.cli", "--home", str(self.home), "serve",
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
@@ -327,8 +341,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.pair()
         thread_id = str(uuid.uuid4())
         async def cli(*extra, thread_env=thread_id):
-            env = dict(os.environ)
-            env.pop("CODEX_THREAD_ID", None)
+            env = dict(self.environment)
             if thread_env:
                 env["CODEX_THREAD_ID"] = thread_env
             process = await asyncio.create_subprocess_exec(sys.executable, "-m", "swarm_client.cli",
@@ -353,6 +366,162 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["delivery"]["state"], "registration_only")
         self.assertEqual(metadata["session"]["registration"]["sessionId"],
                          controlled["session"]["registration"]["sessionId"])
+
+    async def submit_harness_prompt(self, session_id, prompt, sender="discord-test-owner", **extra):
+        async with self.http.post(self.origin + "/test/agent/" + sender, json={
+            "sessionId": session_id, "prompt": prompt, **extra,
+        }) as response:
+            return response.status, await response.json()
+
+    async def terminal_event(self, request_id):
+        for _ in range(100):
+            async with self.http.get(self.origin + "/test/agent-events") as response:
+                events = await response.json()
+            for item in events:
+                if item["update"]["requestId"] == request_id and item["update"]["status"] != "started":
+                    return item["update"]
+            await asyncio.sleep(0.05)
+        self.fail(f"No terminal event for {request_id}")
+
+    async def test_t3_control_uses_exact_thread_and_correlates_results_without_replay(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        await self.pair()
+        workspace = Path(self.temp.name)
+        thread_id = "thread:project:" + str(uuid.uuid4())
+        executable = workspace / "t3"
+        fixture = (Path(__file__).parent / "fixtures/t3_cli.py").read_text()
+        executable.write_text(f"#!{sys.executable}\n" + fixture)
+        executable.chmod(0o700)
+        state = workspace / "t3_state.json"
+        state.write_text(json.dumps({"id": thread_id, "workspace": str(workspace)}))
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "swarm_client.cli", "--home", str(self.home),
+            "connect", "--backend", self.origin, "--project", "swarm", "--workspace", str(workspace),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.environment, "CODEX_THREAD_ID": str(uuid.uuid4()),
+                 "T3CODE_THREAD_ID": thread_id, "T3CODE_CLI_PATH": str(executable)})
+        output, error = await process.communicate()
+        self.assertFalse(error, error.decode())
+        attachment = json.loads(output)
+        self.assertTrue(attachment["delivery"]["ready"], attachment)
+        self.assertFalse(attachment["mcp"]["ready"])
+        session = attachment["session"]["registration"]
+        self.assertEqual(session["harness"], "t3")
+        session_id = session["sessionId"]
+
+        wrong = await self.call("connect", name="wrong", project="swarm", harness="t3", control=True,
+            mode="solo", workspace=str(workspace / "wrong"), harness_session_id=thread_id, t3_cli=str(executable))
+        self.assertEqual(wrong["error"], "t3_workspace_mismatch")
+        server_config = attachment["mcp"]["server_config"]
+        params = StdioServerParameters(**server_config, env={**self.environment, "T3CODE_THREAD_ID": thread_id})
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                result = await client.call_tool("swarm_status")
+                self.assertEqual(json.loads(result.content[0].text)["session"]["sessionId"], session_id)
+        await self.eventually(lambda data: data["backends"][0]["sessions"][0]["mcp"]["ready"])
+
+        status, _ = await self.submit_harness_prompt(session_id, "prompt", sender="another-user")
+        self.assertEqual(status, 400)
+        _, unsupported = await self.submit_harness_prompt(session_id, "prompt", delivery="inject")
+        self.assertEqual(unsupported["error"], "unsupported_delivery_use_queue")
+        _, unsupported = await self.submit_harness_prompt(session_id, "prompt", model="not-available")
+        self.assertEqual(unsupported["error"], "unsupported_model_or_reasoning")
+        for prompt, expected in (("T3 prompt", "completed"), ("lost result", "unknown"), ("needs approval", "unknown")):
+            _, queued = await self.submit_harness_prompt(session_id, prompt)
+            self.assertEqual(queued["status"], "queued")
+            event = await self.terminal_event(queued["requestId"])
+            self.assertEqual(event["status"], expected)
+            if expected == "completed":
+                self.assertIn("T3 final answer", event["output"])
+        self.assertEqual(len(state.with_suffix(".sent").read_text().splitlines()), 3)
+
+    async def test_claude_channel_round_trip_claims_one_exact_live_conversation(self):
+        await self.pair()
+        thread_id = str(uuid.uuid4())
+        workspace = self.temp.name
+        connect = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "swarm_client.cli", "--home", str(self.home),
+            "connect", "--backend", self.origin, "--project", "swarm", "--workspace", workspace, "--mode", "swarm",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.environment, "CLAUDE_CODE_SESSION_ID": thread_id})
+        output, error = await connect.communicate()
+        self.assertFalse(error, error.decode())
+        attachment = json.loads(output)
+        self.assertEqual(connect.returncode, 1, attachment)
+        self.assertEqual(attachment["status"], "registered")
+        self.assertEqual(attachment["delivery"]["state"], "verify_channel")
+        session_id = attachment["session"]["registration"]["sessionId"]
+        self.assertFalse(attachment["mcp"]["ready"])
+        self.assertFalse(attachment["session"]["registration"]["control"])
+        command = shlex.split(attachment["mcp"]["resume_command"])
+        config = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["swarm"]
+        guard = config["env"]["SWARM_CLAUDE_HOOK_ID"]
+        await self.eventually(lambda data: data["backends"][0]["sessions"][0]["state"] == "registered")
+        status, _ = await self.submit_harness_prompt(session_id, "before proof", sender="another-user")
+        self.assertEqual(status, 400)
+
+        def hook(event, native_id=thread_id):
+            session_hook(self.home, guard, {"hook_event_name": event, "session_id": native_id, "cwd": workspace})
+        hook("SessionStart")
+        process = await asyncio.create_subprocess_exec(
+            config["command"], *config["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env={**self.environment, **config["env"], "CLAUDE_CODE_SESSION_ID": thread_id})
+        self.addAsyncCleanup(self.close_mcp_process, process)
+
+        async def send(payload):
+            process.stdin.write((json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode())
+            await process.stdin.drain()
+
+        async def receive(predicate):
+            async with asyncio.timeout(8):
+                while line := await process.stdout.readline():
+                    message = json.loads(line)
+                    if predicate(message):
+                        return message
+                self.fail("Claude MCP stream closed")
+
+        async def tool(serial, name, arguments=None):
+            await send({"id": serial, "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments or {}}})
+            return (await receive(lambda msg: msg.get("id") == serial))["result"]
+
+        await send({"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26",
+                    "capabilities": {}, "clientInfo": {"name": "claude-fixture", "version": "1"}}})
+        initialized = await receive(lambda msg: msg.get("id") == 0)
+        self.assertIn("claude/channel", initialized["result"]["capabilities"]["experimental"])
+        await send({"method": "notifications/initialized"})
+        status = await tool(1, "swarm_status")
+        self.assertEqual(json.loads(status["content"][0]["text"])["session"]["sessionId"], session_id)
+        probe = await receive(lambda msg: msg.get("method") == "notifications/claude/channel")
+        wrong = await tool(2, "swarm_channel_reply", {"request_id": str(uuid.uuid4()), "output": ""})
+        self.assertTrue(wrong["isError"])
+        reply = await tool(3, "swarm_channel_reply",
+                           {"request_id": probe["params"]["meta"]["request_id"], "output": ""})
+        self.assertFalse(reply["isError"])
+        _, queued = await self.submit_harness_prompt(session_id, "Claude prompt", sender="another-user")
+        self.assertEqual(queued["status"], "queued")
+        notification = await receive(lambda msg: msg.get("method") == "notifications/claude/channel")
+        self.assertEqual(notification["params"]["meta"]["request_id"], queued["requestId"])
+        answer = {"request_id": queued["requestId"], "output": "Claude final text"}
+        self.assertFalse((await tool(4, "swarm_channel_reply", answer))["isError"])
+        self.assertTrue((await tool(5, "swarm_channel_reply", answer))["isError"])
+        self.assertIn("Claude final text", (await self.terminal_event(queued["requestId"]))["output"])
+
+        # A retained MCP process has the old env ID after /clear. The hook
+        # records the new actual identity, so that process loses old access.
+        hook("SessionEnd")
+        hook("SessionStart", str(uuid.uuid4()))
+        stale = await tool(6, "swarm_status")
+        self.assertTrue(stale["isError"])
+        self.assertIn("claude_live_session_identity_unavailable", stale["content"][0]["text"])
+
+    async def close_mcp_process(self, process):
+        process.stdin.close()
+        await asyncio.wait_for(process.wait(), 5)
+        self.assertNotIn("Traceback", (await process.stderr.read()).decode())
 
     async def test_workspace_mcp_crud_uses_the_attached_project_without_discord(self):
         from mcp import ClientSession, StdioServerParameters
@@ -417,7 +586,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.http.get(self.origin + "/test/chat-sent") as response:
             self.assertEqual(await response.json(), [])
 
-    async def test_stdio_mcp_reads_and_replies_over_the_registered_socket(self):
+    async def test_stdio_mcp_reads_replies_and_reacts_over_the_registered_socket(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
@@ -434,8 +603,11 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as mcp:
                 await mcp.initialize()
-                names = {tool.name for tool in (await mcp.list_tools()).tools}
-                self.assertEqual(names, {"swarm_status", "discord_get_channel", "discord_read_messages", "discord_send_message"} | WORKSPACE_TOOLS)
+                tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
+                react = "discord_react_to_message"
+                self.assertEqual(set(tools), {"swarm_status", "discord_get_channel", "discord_read_messages",
+                    "discord_send_message", "discord_list_emojis", react} | WORKSPACE_TOOLS)
+                self.assertTrue(tools[react].annotations.idempotentHint)
 
                 async def tool(name, **arguments):
                     result = await mcp.call_tool(name, arguments)
@@ -452,21 +624,68 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 page = await reading
                 self.assertEqual([m["id"] for m in page["messages"]], ["4", "5"])
                 self.assertIn("🌍", page["messages"][0]["content"])
+                self.assertEqual(page["messages"][1]["replyToMessageId"], "4")
+                self.assertEqual(page["messages"][1]["footer"], "Agent: test sender")
+                self.assertEqual(page["nextAfterMessageId"], "5")
                 older = await tool("discord_read_messages", channel_id="456", limit=2,
                     before_message_id=page["nextBeforeMessageId"])
                 self.assertEqual([m["id"] for m in older["messages"]], ["2", "3"])
+                newer = await tool("discord_read_messages", channel_id="456", limit=1,
+                    after_message_id=older["nextAfterMessageId"])
+                self.assertEqual([m["id"] for m in newer["messages"]], ["4"])
+                replies = await tool("discord_read_messages", channel_id="456", after_message_id="4")
+                self.assertEqual([m["id"] for m in replies["messages"]], ["5"])
+                caught_up = await tool("discord_read_messages", channel_id="456", after_message_id="5")
+                self.assertEqual(caught_up["messages"], [])
+                self.assertEqual(caught_up["nextAfterMessageId"], "5")
+                for arguments, reason in [
+                    ({"before_message_id": "4", "after_message_id": "3"}, "mutually exclusive"),
+                    ({"after_message_id": "0"}, "validation error"),
+                    ({"after_message_id": "18446744073709551616"}, "invalid_discord_id"),
+                ]:
+                    invalid_cursor = await mcp.call_tool("discord_read_messages", {"channel_id": "456", **arguments})
+                    self.assertTrue(invalid_cursor.isError)
+                    self.assertIn(reason, invalid_cursor.content[0].text)
                 sent = await tool("discord_send_message", channel_id="456", content="Tests passed 🌍",
                     reply_to_message_id="5")
                 self.assertEqual(sent["url"], "https://discord.com/channels/1/456/900")
-                await tool("discord_send_message", channel_id="123", content="General update")
+                catalog = await tool("discord_list_emojis", channel_id="456", query="WAV")
+                emoji = catalog["emojis"][0]
+                self.assertEqual(catalog["guildId"], "1")
+                self.assertEqual(emoji["name"], "wave")
+                self.assertEqual(emoji["messageText"], "<a:wave:123456789>")
+                await tool("discord_send_message", channel_id="123", content=emoji["messageText"])
+                target = {"channel_id": "456", "message_id": "5"}
+                default_reaction = await tool(react, **target)
+                self.assertEqual(default_reaction,
+                    {"status": "ok", "channelId": "456", "messageId": "5", "emoji": "👍"})
+                self.assertEqual(await tool(react, emoji="👍", **target), default_reaction)
+                self.assertEqual((await tool(react, emoji="👩🏽‍💻", **target))["emoji"], "👩🏽‍💻")
+                self.assertEqual((await tool(react, emoji=emoji["reactionEmoji"], **target))["emoji"], "wave:123456789")
+                updated = await tool("discord_read_messages", channel_id="456", limit=1)
+                self.assertCountEqual(updated["messages"][0]["reactions"],
+                    [{"emoji": emoji, "count": 1, "botReacted": True}
+                     for emoji in ("👍", "👩🏽‍💻", "wave:123456789")])
+                for args, code in [
+                    ({**target, "emoji": "not an emoji"}, "invalid_emoji"),
+                    ({**target, "message_id": "999"}, "discord_message_not_found"),
+                    ({**target, "channel_id": "789"}, "discord_access_denied"),
+                ]:
+                    error = await mcp.call_tool(react, args)
+                    self.assertTrue(error.isError)
+                    self.assertIn(code, error.content[0].text)
                 denied = await mcp.call_tool("discord_read_messages", {"channel_id": "789"})
                 self.assertTrue(denied.isError)
                 self.assertIn("discord_access_denied", denied.content[0].text)
+                denied_catalog = await mcp.call_tool("discord_list_emojis", {"channel_id": "789"})
+                self.assertTrue(denied_catalog.isError)
+                self.assertIn("discord_access_denied", denied_catalog.content[0].text)
                 invalid = await mcp.call_tool("discord_send_message", {"channel_id": "123", "content": "x" * 1801})
                 self.assertTrue(invalid.isError)
                 await self.call("disconnect", session_id=session_id)
                 offline = await mcp.call_tool("discord_send_message", {"channel_id": "123", "content": "too late"})
                 self.assertTrue(offline.isError)
+                self.assertTrue((await mcp.call_tool(react, target)).isError)
         async with self.http.get(self.origin + "/test/chat-sent") as response:
             sent_messages = await response.json()
         self.assertEqual(len(sent_messages), 2)
@@ -475,9 +694,75 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent_messages[0]["attribution"]["agentName"], "chat-agent")
         self.assertEqual(sent_messages[0]["attribution"]["ownerId"], "discord-test-owner")
         self.assertEqual(sent_messages[0]["content"], "Tests passed 🌍")
+        self.assertEqual(sent_messages[1]["content"], "<a:wave:123456789>")
         async with self.http.get(self.origin + "/diagnostics") as response:
             connections = (await response.json())["activeConnections"]
         self.assertEqual([c["id"] for c in connections], [original_connection])
+
+    async def test_stdio_mcp_images_are_opt_in_and_bounded(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from mcp.types import ImageContent
+
+        await self.pair()
+        connected = await self.call("connect", name="vision-agent", project="swarm", harness="codex",
+            mode="solo", workspace=self.temp.name, control=False)
+        session_id = connected["session"]["registration"]["sessionId"]
+        downloads = Path(self.temp.name) / "cdn-calls"
+        fixture = ROOT / "Client/tests/fixtures/mcp_discord_cdn.py"
+        params = StdioServerParameters(command=sys.executable, args=[str(fixture), str(downloads),
+            "--home", str(self.home), "mcp", "--backend", self.origin, "--session", session_id])
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as mcp:
+                await mcp.initialize()
+                arguments = {"channel_id": "456", "limit": 2}
+                plain = await mcp.call_tool("discord_read_messages", arguments)
+                self.assertFalse(plain.isError, plain.content[0].text)
+                self.assertEqual(plain.structuredContent["imageResults"], [])
+                self.assertEqual(len(plain.content), 1)
+                self.assertFalse(downloads.exists())
+
+                with_images = await mcp.call_tool("discord_read_messages", {**arguments, "include_images": True})
+                self.assertFalse(with_images.isError, with_images.content[0].text)
+                page = with_images.structuredContent
+                self.assertEqual(json.loads(with_images.content[0].text), page)
+                self.assertEqual(page["messages"], plain.structuredContent["messages"])
+                self.assertEqual(len(with_images.content), 4)
+                for image, (mime_type, data) in zip(with_images.content[1:], [
+                    ("image/jpeg", "/9j/"), ("image/webp", "UklGRgAAAABXRUJQ"), ("image/png", "iVBORw0KGgo="),
+                ], strict=True):
+                    self.assertIsInstance(image, ImageContent)
+                    self.assertEqual((image.mimeType, image.data), (mime_type, data))
+                results = {item["name"]: item for item in page["imageResults"]}
+                self.assertEqual([(item["messageId"], item["name"], item["imageIndex"])
+                                  for item in results.values() if item["status"] == "included"], [
+                    ("5", "first.jpg", 0), ("4", "second.webp", 1), ("4", "third.png", 2),
+                ])
+                for name, status, reason in [
+                    ("large.png", "skipped", "too_large"),
+                    ("stream-large.png", "skipped", "too_large"),
+                    ("old-link.png", "unavailable", "download_failed"),
+                    ("redirect.png", "unavailable", "download_failed"),
+                    ("over-count.png", "skipped", "over_budget"),
+                    ("notes.txt", "skipped", "unsupported_type"),
+                    ("outside.png", "unavailable", "invalid_cdn_url"),
+                ]:
+                    self.assertEqual((results[name]["status"], results[name]["reason"]), (status, reason))
+                self.assertEqual(downloads.read_text().splitlines(), [
+                    "stream-large.png", "old-link.png", "redirect.png", "first.jpg", "second.webp", "third.png",
+                ])
+
+                budget = await mcp.call_tool("discord_read_messages", {
+                    "channel_id": "456", "limit": 1, "before_message_id": "4", "include_images": True,
+                })
+                self.assertFalse(budget.isError, budget.content[0].text)
+                self.assertEqual([(item["name"], item["status"], item.get("reason"))
+                                  for item in budget.structuredContent["imageResults"]], [
+                    ("full.png", "included", None), ("almost-full.png", "included", None),
+                    ("over-total.png", "skipped", "over_budget"), ("fits-remaining.gif", "included", None),
+                ])
+                self.assertEqual(len(budget.content), 4)
+                self.assertEqual(budget.content[3].mimeType, "image/gif")
 
     async def test_cli_saves_project_preferences_without_credentials(self):
         await self.pair()
@@ -487,7 +772,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async def cli(*arguments):
             process = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "swarm_client.cli", "--home", str(self.home), *arguments,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.environment)
             output, error = await process.communicate()
             self.assertEqual(process.returncode, 0, error.decode() + output.decode())
             return json.loads(output)
@@ -558,7 +843,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         process = await asyncio.create_subprocess_exec(sys.executable, "-m", "swarm_client.cli",
             "--home", str(self.home), "connect", "--backend", self.origin, "--workspace", self.temp.name,
             "--project", "swarm", "--harness", "codex", "--harness-session-id", str(uuid.uuid4()),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.environment)
         output, error = await process.communicate()
         self.assertFalse(error, error.decode())
         self.assertEqual(process.returncode, 1)

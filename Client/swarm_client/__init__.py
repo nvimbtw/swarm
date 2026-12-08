@@ -1,3 +1,3 @@
-"""Swarm local connector and native Codex daemon integration."""
+"""Swarm local connector for Codex, Claude Code and T3 Code."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

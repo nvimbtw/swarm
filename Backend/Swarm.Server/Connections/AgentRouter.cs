@@ -33,12 +33,22 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
             request.Acknowledgment.TrySetException(new AgentRequestException("connection_lost_delivery_unknown"));
             if (request.Persistent) await data.RecordRequestUpdateAsync(requestId, "unknown", error: "Connection lost; delivery state is unknown.");
             await sink.PublishAsync(request.Destination, new AgentEvent(requestId, request.SessionId, "unknown",
-                Error: "Connection lost. Check local Codex before resending; accepted work is not replayed."));
+                Error: "Connection lost. Check the local conversation before resending; accepted work is not replayed."));
         }
     }
 
     public Task<JsonElement> DescribeAsync(string senderId, Guid sessionId, CancellationToken ct = default) =>
         ExchangeAsync(senderId, sessionId, "agent.describe", null, new(senderId, 0), ct);
+
+    public async Task NotifySessionDisconnectedAsync(Guid connectionId, Guid sessionId, CancellationToken ct = default)
+    {
+        if (!_connections.TryGetValue(connectionId, out var transport) || !transport.Authenticated()) return;
+        try
+        {
+            await transport.Send(new { version = 1, id = Guid.NewGuid(), type = "session.disconnected", payload = new { sessionId } }, ct);
+        }
+        catch { /* Best-effort notification: the session is already removed from registry and database. */ }
+    }
 
     public async Task<AgentReply> SubmitAsync(AgentDestination destination, AgentRequest request,
         CancellationToken ct = default)
@@ -108,7 +118,7 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         {
             if (persisted) await data.RecordRequestUpdateAsync(requestId, "unknown", error: "Delivery confirmation timed out.");
             _pendingRequests.TryRemove(requestId, out _);
-            throw new AgentRequestException("delivery_unknown_check_local_codex");
+            throw new AgentRequestException("delivery_unknown_check_local_conversation");
         }
         catch (System.Net.WebSockets.WebSocketException)
         {

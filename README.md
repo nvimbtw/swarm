@@ -12,7 +12,7 @@ The React/TypeScript dashboard has a live Overview page for connection diagnosti
 
 ## Local connector and connection skill
 
-See [Client/README.md](Client/README.md) for installation, Discord pairing, connecting multiple sessions through one local service, protocol details, and verification. The connection skill source is [skills/swarm-connect/SKILL.md](skills/swarm-connect/SKILL.md); register it with Codex through a user-level symlink. Native Codex CLI attachments using `--control` receive `/agent` requests over the shared WebSocket. Native controlled `connect` also installs and live-reloads `swarm mcp --auto`, verifies the chat and workspace tools in the existing conversation, and reports `mcp.ready` without a harness restart. These tools use that same backend connection; see [MCP setup](Client/README.md#give-the-harness-discord-mcp-tools).
+Use the [Swarm connection skill](skills/swarm-connect/SKILL.md) from the conversation you want to attach. Native Codex uses its app-server daemon and verifies MCP during connect. Claude Code uses Channels and requires a one-time startup opt-in for the resumed session. T3 Code queues work through its local CLI and loads Swarm MCP through its provider settings. Installation, exact identity sources, and readiness checks are in the [connector guide](Client/README.md).
 
 ## Agent workspace tools
 
@@ -104,15 +104,9 @@ Users choose a mode when connecting:
 
 Multiple agents can contribute to the same item and discuss their work in its thread. The server attributes agent messages to the authenticated session and records who initiated a request and which session handled it.
 
-Requests support `queue` and `inject` delivery modes. Sending a message and switching an active assignment are distinct actions. Discord `/agent session:… prompt:…` defaults to queue, with optional model/reasoning and explicit injection. Local approvals remain in Codex. Agents can post chosen shared questions and updates through MCP, read the replies, and receive follow-up instructions through `/agent`; there is no automatic wait/resume for Discord questions.
+Requests support `queue` and `inject` delivery modes. Sending a message and switching an active assignment are distinct actions. Discord `/agent session:… prompt:…` defaults to queue, with optional model/reasoning and explicit injection. Approvals stay in the local harness. Agents can post chosen shared questions and updates through MCP, read the replies, and receive follow-up instructions through `/agent`; there is no automatic wait/resume for Discord questions.
 
-Harness support is planned in this order:
-
-1. Codex
-2. OpenCode
-3. T3 Code
-
-Each harness needs an adapter for identifying its session, delivering messages, and reporting activity. MCP provides the tools agents use to access Swarm; waking an idle harness session requires a separate integration.
+Each harness adapter identifies the exact conversation and handles delivery and completion. MCP provides the shared chat and workspace tools. See [harness capabilities](Client/README.md#connect-an-existing-conversation).
 
 ## Architecture
 
@@ -120,7 +114,7 @@ Each harness needs an adapter for identifying its session, delivering messages, 
 | --- | --- | --- |
 | Central server | C# / ASP.NET Core | Shared project and task services, permissions, session registration, request routing, persistence, and event history. |
 | Discord integration | Module in the central server | Translate Discord interactions into server actions and publish shared updates into threads. |
-| Local connector | Python | Maintain a shared authenticated WebSocket, register multiple sessions, deliver native Codex requests/results, and serve local MCP chat tools; other control adapters are planned. |
+| Local connector | Python | Maintain a shared authenticated WebSocket, register multiple sessions, deliver requests and results through harness adapters, and serve local MCP tools. |
 | Dashboard API | Part of the central server | Provide snapshots and live updates about projects, sessions, queues, and work. |
 | Dashboard | React / TypeScript, Vite, Tailwind CSS | Live connection diagnostics and an Admin design preview; agent activity and task integrations are planned. |
 | Database | SQLite | Store credentials, session/request records, initiatives, issues/features, versioned documents, relationships, and history. |

@@ -1,13 +1,20 @@
+import { useEffect, useRef, useState } from 'react'
 import type { CompanionPose } from '../../data/fixtures'
 import { cn } from '../../lib/cn'
+import { COMPANION_ART } from './companion-frames'
 
-const FILES: Record<CompanionPose, string> = {
-  generating: 'generating',
-  'request-sent': 'request-sent',
-  'request-received': 'request-received',
-  away: 'away',
-  completed: 'completed',
-  offline: 'offline',
+// Frame sets by pixels per side, smallest first (see scripts/companion-ascii.py).
+const SETS = [32, 64, 128] as const
+// The ascii-magic kit's colour keys: each frame character indexes the pose's palette.
+const KEYS = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+// Each pose is an 8-frame loop: about a second when busy, four seconds asleep.
+const FPS: Record<CompanionPose, number> = {
+  generating: 8,
+  'request-sent': 6,
+  'request-received': 6,
+  away: 4,
+  completed: 6,
+  offline: 2,
 }
 
 interface CompanionProps {
@@ -16,23 +23,66 @@ interface CompanionProps {
   className?: string
 }
 
+let scratch: HTMLCanvasElement | undefined
+
 /**
- * The session's body. The pose carries state, so it is decorative here: the
- * state word beside it is what a screen reader announces.
+ * Paints one frame in the artwork's own colours: one pixel per character on a
+ * scratch canvas, then scaled onto the slot at its real screen resolution.
+ */
+function paint(canvas: HTMLCanvasElement, frame: string, palette: string[], pixels: number) {
+  const ctx = canvas.getContext('2d')
+  scratch ??= document.createElement('canvas')
+  const art = scratch.getContext('2d')
+  if (!ctx || !art) return
+  scratch.width = scratch.height = pixels
+  frame.split('\n').forEach((line, y) => {
+    for (let x = 0; x < line.length; x++) {
+      if (line[x] === ' ') continue
+      art.fillStyle = palette[KEYS.indexOf(line[x])]
+      art.fillRect(x, y, 1, 1)
+    }
+  })
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  // Smooth when shrinking so detail survives; crisp blocks if a slot is ever larger than the art.
+  ctx.imageSmoothingEnabled = pixels > canvas.width
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(scratch, 0, 0, canvas.width, canvas.height)
+}
+
+/**
+ * The session's body, as pixel art converted from the companion artwork.
+ * The pose carries state, so it is decorative here: the state word beside it
+ * is what a screen reader announces.
  */
 export function Companion({ pose, size = 24, className }: CompanionProps) {
-  const base = `${import.meta.env.BASE_URL}companion/${FILES[pose]}`
+  // shortcut: the pixel ratio is read on render, so a zoom or monitor change shows after the next re-render.
+  const device = Math.round(size * (window.devicePixelRatio || 1))
+  const pixels = SETS.find((set) => set >= device) ?? SETS[SETS.length - 1]
+  const { palette, frames } = COMPANION_ART[pixels][pose]
+  const ref = useRef<HTMLCanvasElement>(null)
+  const [tick, setTick] = useState(0)
+  const index = tick % frames.length
+
+  useEffect(() => {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setTick((t) => t + 1)
+    }, 1000 / FPS[pose])
+    return () => window.clearInterval(timer)
+  }, [pose])
+
+  useEffect(() => {
+    if (ref.current) paint(ref.current, frames[index], palette, pixels)
+  }, [frames, index, palette, pixels, device])
+
   return (
-    <img
-      src={`${base}-128.webp`}
-      srcSet={`${base}-64.webp 64w, ${base}-128.webp 128w`}
-      sizes={`${size}px`}
-      alt=""
+    <canvas
+      ref={ref}
       aria-hidden="true"
-      width={size}
-      height={size}
-      draggable={false}
-      className={cn('select-none object-contain', className)}
+      data-frame={index}
+      width={device}
+      height={device}
+      className={cn('shrink-0 select-none', className)}
       style={{ width: size, height: size }}
     />
   )
