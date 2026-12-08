@@ -64,7 +64,7 @@ Native Codex requires a live thread on the daemon and the `thread/queue/*` and `
 
 T3 requires the host CLI with `thread show --json` and `thread send --wait --json` (verified read-only with v0.1.14-nightly.20261130.5479). The connector resolves the executable from `T3CODE_CLI_PATH`, `PATH`, or `~/.t3/bin/t3` and passes `T3CODE_HOME` as `--base-dir` when set. The CLI authenticates to the running local T3 server. It queues behind active work and preserves the thread's selected provider and settings. If the CLI returns while waiting for local input, Swarm reports an unconfirmed result and directs the user to T3. It does not collect a later result from that run. Other queued requests can still be submitted.
 
-For T3, MCP readiness records the last successful verification in that thread. A fully ready attachment returns `status: registered`, `delivery.ready: true`, and `mcp.ready: true`. An unfinished controlled setup may return nonzero with a registered attachment and follow-up instructions. Reconnecting the same conversation/workspace/project reuses its Swarm session ID. `connect` saves backend, project, and mode preferences under `.swarm/config.json`.
+For T3, MCP readiness records the last successful verification in that thread. A fully ready attachment returns `status: registered`, `delivery.ready: true`, and `mcp.ready: true`. An unfinished controlled setup may return nonzero with a registered attachment and follow-up instructions. The Swarm session ID is derived from the conversation ID (with the machine, paired Discord owner and backend), so reconnecting the same conversation, including after a connector restart, keeps its session ID, Discord defaults and request history. `connect` saves backend, project, and mode preferences under `.swarm/config.json`.
 
 ## Use from Discord
 
@@ -176,7 +176,7 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 
 | Symptom | Check or action |
 | --- | --- |
-| Empty Discord session picker | Check `registration.control` and `delivery.ready`. Metadata-only sessions are hidden. Solo also requires the paired Discord account. |
+| Empty Discord session picker | Check `registration.control` and `delivery.ready`. Metadata-only sessions are hidden. Solo also requires the paired Discord account. Ended conversations (settled/archived/deleted T3 thread, unloaded Codex thread, exited or `/clear`ed Claude session) are unregistered by the connector within about 30 seconds (`SWARM_LIVENESS_SECONDS`); connect again to bring one back under the same ID. |
 | `mcp_live_reload_unavailable` / `mcp_config_unavailable` | Run the full `mcp.registration_command` printed by `connect` in the same Codex profile. If config could not be read, check any existing entry with `codex mcp get swarm` first. Keep the connector running, restart Codex, resume the same thread, and retry `connect` to verify readiness. |
 | `mcp_config_conflict` | Another `swarm` MCP entry exists; the connector preserves it. Inspect that entry before deciding how to resolve the conflict. |
 | `pairing_required` | Pair again if the credential was revoked, replaced, or the backend database was reset. Credentials persist across ordinary backend restarts. |
@@ -185,7 +185,7 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 | Updated code seems unchanged | Check the running version. Restart the connector and reattach its sessions when no active work will be disturbed; editing files does not reload Python. |
 | `unknown` delivery or connection lost | Check the local conversation before resending. Accepted work may still be running. |
 
-Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by the harness can continue. Connector restarts discard local attachments and waiting requests but retain credentials. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
+Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by the harness can continue. Connector restarts discard local attachments and waiting requests but retain credentials; reconnecting a conversation afterwards restores the same session ID. The backend drops a connector that stops answering WebSocket pings within about a minute, so its sessions leave the pickers. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
 
 ## Manage initiatives, issues/features and documents
 

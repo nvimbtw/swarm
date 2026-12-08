@@ -11,8 +11,13 @@ verb = args[1]
 state = Path(__file__).with_name("t3_state.json")
 config = json.loads(state.read_text())
 if verb == "show":
+    if config.get("gone"):
+        print(f"Thread {args[-1]} is no longer available.", file=sys.stderr)
+        sys.exit(1)
     assert args[-1] == config["id"]
-    print(json.dumps({"thread": {"threadId": config["id"], "worktreePath": config["workspace"]}}))
+    print(json.dumps({"thread": {"threadId": config["id"], "worktreePath": config["workspace"],
+                                 "model": config.get("model"), "archived": config.get("archived", False),
+                                 "settled": config.get("settled", False)}}))
 elif verb == "list":
     print(json.dumps([{"threadId": config["id"]}]))
 elif verb == "send":

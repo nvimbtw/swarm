@@ -11,7 +11,7 @@ import uuid
 from .harness import HarnessError, prompt_text, validate_queue_options
 from .mcp_setup import server_command
 from .protocol import MAX_OUTPUT_CHARS
-from .storage import write_json
+from .storage import read_json, write_json
 
 LEASE_SECONDS = 12
 REPLY_SECONDS = 3600
@@ -27,7 +27,11 @@ def session_hook(home, receiver, event):
     name = event["hook_event_name"]
     if name == "SessionStart":
         session_id = str(uuid.UUID(event["session_id"]))
-        write_json(identity, {"session_id": session_id, "workspace": str(Path(event["cwd"]).resolve())})
+        record = {"session_id": session_id, "workspace": str(Path(event["cwd"]).resolve())}
+        model = event.get("model")
+        if isinstance(model, str) and 0 < len(model) <= 100 and model.isprintable():
+            record["model"] = model
+        write_json(identity, record)
     elif name == "SessionEnd":
         identity.unlink(missing_ok=True)
 
@@ -61,6 +65,17 @@ class ClaudeAdapter:
         # The Bash environment gives the exact ID, but only a channel round
         # trip proves there is a receiver in the live conversation.
         pass
+
+    async def inspect(self, session):
+        """SessionEnd deletes the hook's identity file and /clear replaces it with another
+        conversation; either way this conversation has ended unless its channel still answers."""
+        path = session.get("claude_identity")
+        if not path:
+            return {"alive": None}  # Channel hooks never reported this conversation.
+        identity = read_json(Path(path), {})
+        if identity.get("session_id") == session["harness_session_id"]:
+            return {"alive": True, "model": identity.get("model")}
+        return {"alive": self.available(self.channels.get(session["registration"]["sessionId"]))}
 
     async def describe(self, session):
         channel = self.channel(session)

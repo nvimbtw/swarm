@@ -40,7 +40,7 @@ Every subsequent envelope contains `version: 1`, `id`, `type`, and, when needed,
 
 | Request | Payload | Reply |
 | --- | --- | --- |
-| `session.register` | `sessionId`, `name`, `projectId`, `harness`, `mode`, `control` | `session.registered` |
+| `session.register` | `sessionId`, `name`, `projectId`, `harness`, `mode`, `control`, optional `model` (display only) | `session.registered` |
 | `session.unregister` | `sessionId` | `session.unregistered`, with `removed` |
 | `session.list` | None | `session.listed`, with owner-scoped registrations |
 | `ping` | None | `pong` |
