@@ -136,10 +136,21 @@ class SessionToolRequestTests(unittest.IsolatedAsyncioTestCase):
             request=AsyncMock(return_value={"payload": {"item": {"id": 1}}}))
         connector = Connector(None, None)
         result = await connector.session_tool(link, {"operation": "workspace", "session_id": "one",
-            "kind": "workspace.initiative.create", "title": "Epic", "sessionId": "forged",
+            "kind": "workspace.initiative.create", "summary": "Epic", "labels": ["area:x"], "sessionId": "forged",
             "projectId": "other", "authorMemberId": 999})
         self.assertEqual(result["item"]["id"], 1)
-        link.request.assert_awaited_once_with("workspace.initiative.create", {"sessionId": "one", "title": "Epic"})
+        link.request.assert_awaited_once_with("workspace.initiative.create",
+                                              {"sessionId": "one", "summary": "Epic", "labels": ["area:x"]})
+
+    async def test_jira_backed_items_have_no_delete_operation(self):
+        self.assertIn("document_delete", WORKSPACE_TOOLS)
+        self.assertFalse({"initiative_delete", "work_item_delete"} & WORKSPACE_TOOLS)
+        link = SimpleNamespace(sessions={"one": {"state": "registered", "registration": {"sessionId": "one"}}},
+            request=AsyncMock())
+        for kind in ("workspace.initiative.delete", "workspace.work_item.delete"):
+            with self.assertRaisesRegex(BackendError, "invalid_tool_operation"):
+                await Connector(None, None).session_tool(link, {"session_id": "one", "kind": kind, "key": "SWARM-1"})
+        link.request.assert_not_awaited()
 
     async def test_uncertain_workspace_write_is_not_retried(self):
         link = SimpleNamespace(sessions={"one": {"state": "registered", "registration": {"sessionId": "one"}}},
@@ -523,7 +534,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(process.wait(), 5)
         self.assertNotIn("Traceback", (await process.stderr.read()).decode())
 
-    async def test_workspace_mcp_crud_uses_the_attached_project_without_discord(self):
+    async def test_workspace_mcp_tools_use_the_attached_project_jira_and_documents_without_discord(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
@@ -545,18 +556,56 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result.isError, result)
                     return json.loads(result.content[0].text)
 
-                epic = (await tool("initiative_create", title="Agent workspace", brief_markdown="Big goal"))["item"]
-                feature = (await tool("work_item_create", title="Search features", type="feature",
-                                      initiative_id=epic["id"]))["item"]
-                issue = (await tool("work_item_create", title="Fix filters", type="issue",
-                                    initiative_id=epic["id"]))["item"]
-                children = await tool("work_item_list", initiative_id=epic["id"], status="open", type="feature")
-                self.assertEqual([item["id"] for item in children["items"]], [feature["id"]])
-                self.assertEqual(children["items"][0]["initiativeTitle"], epic["title"])
-                self.assertEqual((await tool("initiative_list", query="workspace"))["total"], 1)
-                epic = (await tool("initiative_update", id=epic["id"], expected_version=1,
-                                   brief_markdown="Updated scope"))["item"]
-                self.assertEqual((await tool("initiative_get", id=epic["id"]))["item"]["version"], 2)
+                tools = {item.name: item for item in (await mcp.list_tools()).tools}
+                self.assertNotIn("initiative_delete", tools)
+                self.assertNotIn("work_item_delete", tools)
+                self.assertIn("document_delete", tools)
+                update_schema = tools["work_item_update"].inputSchema
+                self.assertNotIn("expected_version", update_schema["properties"])
+                self.assertIn("key", update_schema["required"])
+                self.assertIn("only after the user agrees", tools["work_item_update"].description)
+                self.assertIn("only after the user agrees", tools["initiative_update"].description)
+                self.assertIn("page_token", tools["work_item_list"].inputSchema["properties"])
+
+                # Initiatives and work items are Jira issues (an in-memory fake in this backend fixture).
+                epic = (await tool("initiative_create", summary="Agent workspace",
+                                   description_markdown="Big **goal**"))["item"]
+                self.assertRegex(epic["key"], r"^SWARM-\d+$")
+                self.assertEqual((epic["type"], epic["status"]), ("Epic", "To Do"))
+                self.assertTrue(epic["url"].endswith("/browse/" + epic["key"]))
+                feature = (await tool("work_item_create", summary="Search features", type="Story",
+                                      labels=["kind:feature", "size:s"], initiative_key=epic["key"]))["item"]
+                issue = (await tool("work_item_create", summary="Fix filters", type="Bug",
+                                    initiative_key=epic["key"]))["item"]
+                task = (await tool("work_item_create", summary="Standalone chore"))["item"]
+                self.assertEqual(task["type"], "Task")
+                self.assertEqual(feature["labels"], ["kind:feature", "size:s"])
+                self.assertEqual(feature["parent"]["key"], epic["key"])
+                children = await tool("work_item_list", initiative_key=epic["key"], status="To Do", type="Story")
+                self.assertEqual([item["key"] for item in children["items"]], [feature["key"]])
+                self.assertEqual(children["items"][0]["parent"]["summary"], epic["summary"])
+                page = await tool("work_item_list", limit=2)
+                more = await tool("work_item_list", limit=2, page_token=page["nextPageToken"])
+                self.assertEqual(len(page["items"]) + len(more["items"]), 3)
+                self.assertIsNone(more["nextPageToken"])
+                self.assertEqual(len((await tool("initiative_list", query="workspace"))["items"]), 1)
+                epic = (await tool("initiative_update", key=epic["key"], description_markdown="Updated scope"))["item"]
+                self.assertEqual((await tool("initiative_get", key=epic["key"]))["item"]["descriptionMarkdown"],
+                                 "Updated scope")
+                invalid = await mcp.call_tool("work_item_create", {"summary": "Bad", "type": "Feature"})
+                self.assertTrue(invalid.isError)
+                self.assertIn("invalid_issue_type", invalid.content[0].text)
+                self.assertIn("Task, Bug, Story", invalid.content[0].text)
+                numeric = await mcp.call_tool("work_item_get", {"key": "12"})
+                self.assertTrue(numeric.isError)
+                wrong_status = await mcp.call_tool("work_item_update", {"key": feature["key"], "status": "verification"})
+                self.assertTrue(wrong_status.isError)
+                self.assertIn("In Review", wrong_status.content[0].text)
+                feature = (await tool("work_item_update", key=feature["key"], status="In Review"))["item"]
+                self.assertEqual((await tool("work_item_get", key=feature["key"]))["item"]["status"], "In Review")
+                unlinked = (await tool("work_item_update", key=issue["key"], clear_initiative=True))["item"]
+                self.assertIsNone(unlinked["parent"])
+
                 document = (await tool("document_create", title="API design", markdown="# Initial"))["item"]
                 document = (await tool("document_update", id=document["id"], expected_version=1,
                                        markdown="# Revised 🌍"))["item"]
@@ -566,20 +615,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                                               "markdown": "Overwrite"})
                 self.assertTrue(stale.isError)
                 self.assertIn("version_conflict_read_again", stale.content[0].text)
-                invalid = await mcp.call_tool("work_item_create", {"title": "Bad", "type": "epic"})
-                self.assertTrue(invalid.isError)
-                blocked = await mcp.call_tool("initiative_delete", {"id": epic["id"], "expected_version": 2})
-                self.assertTrue(blocked.isError)
-                self.assertIn("initiative_has_work_items", blocked.content[0].text)
-                feature = (await tool("work_item_update", id=feature["id"], expected_version=1,
-                                      status="verification"))["item"]
-                self.assertEqual((await tool("work_item_get", id=feature["id"]))["item"]["status"], "verification")
-                for item in (feature, issue):
-                    await tool("work_item_delete", id=item["id"], expected_version=item["version"])
-                await tool("initiative_delete", id=epic["id"], expected_version=epic["version"])
                 await tool("document_delete", id=document["id"], expected_version=document["version"])
-                self.assertEqual((await tool("initiative_list"))["total"], 0)
-                self.assertEqual((await tool("work_item_list"))["total"], 0)
                 self.assertEqual((await tool("document_list"))["total"], 0)
         connection_after = (await self.call("sessions"))["payload"][0]["connectionId"]
         self.assertEqual(connection_before, connection_after)
