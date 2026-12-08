@@ -5,7 +5,7 @@ namespace Swarm.Server.Db.Repositories;
 
 public sealed partial class WorkspaceRepository
 {
-    private static async Task<object> WriteAsync(SqliteConnection connection, SqliteTransaction transaction,
+    private static async Task<(object Result, long Id)> WriteAsync(SqliteConnection connection, SqliteTransaction transaction,
         string entity, string table, string action, long projectId, long memberId, Guid sessionId,
         WorkspaceRequest request, CancellationToken ct)
     {
@@ -115,8 +115,12 @@ public sealed partial class WorkspaceRepository
                 """, ("$id", id), ("$member", memberId), ("$session", sessionId.ToString()),
                 ("$kind", action), ("$old", (object?)old?.Status ?? DBNull.Value), ("$new", status),
                 ("$summary", title), ("$now", now));
-        return action == "delete" ? new { id, deleted = true, version = old!.Version + 1 }
-            : new { item = await GetAsync(connection, transaction, entity, table, projectId, id, ct) };
+        object result;
+        if (action == "delete")
+            result = new { id, deleted = true, version = old!.Version + 1 };
+        else
+            result = new { item = await GetAsync(connection, transaction, entity, table, projectId, id, ct) };
+        return (result, id);
     }
 
 }

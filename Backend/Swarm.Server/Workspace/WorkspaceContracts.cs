@@ -21,6 +21,13 @@ public interface IWorkspaceRepository
     Task<object> ExecuteAsync(RegisteredSession session, string kind, WorkspaceRequest request, CancellationToken ct);
 }
 
+public interface IWorkspaceDiscordPublisher
+{
+    Task AfterWriteAsync(long projectId, string entity, string action, long itemId, string title,
+        string? status, CancellationToken ct);
+    Task PublishPendingDocumentsAsync(long projectId, CancellationToken ct);
+}
+
 public sealed class WorkspaceService(SessionRegistry sessions, IWorkspaceRepository repository)
 {
     public Task<object> ExecuteAsync(Guid connectionId, string kind, WorkspaceRequest request, CancellationToken ct)

@@ -24,6 +24,33 @@ public sealed class ProjectProvisioning(DatabaseService database)
             long serverId = await Scalar("SELECT ID FROM Server WHERE DiscordGuildID=$id;", ("$id", guild));
             await Execute("INSERT INTO Project (ServerID, Key, Name) VALUES ($server, $key, $name) ON CONFLICT(Key) DO NOTHING;",
                 ("$server", serverId), ("$key", key), ("$name", name));
+            await Execute("""
+                UPDATE Project SET Name=$name,
+                    RepositoryURL=COALESCE($repository, RepositoryURL)
+                WHERE Key=$key;
+                """, ("$name", name), ("$repository", project["RepositoryUrl"]),
+                ("$key", key));
+            if (project["DiscordCategoryId"] is { } categoryId)
+            {
+                await Execute("UPDATE Project SET DiscordCategoryID=$category WHERE Key=$key;",
+                    ("$category", categoryId), ("$key", key));
+            }
+            foreach (var channel in project.GetSection("Channels").GetChildren())
+            {
+                string channelName = channel["Name"] ?? channel.Key;
+                string type = channel["Type"] ?? "text";
+                if (channel["DiscordChannelId"] is { } channelId)
+                {
+                    await Execute("""
+                        INSERT INTO Channel (ProjectID, DiscordChannelID, Name, Type)
+                        SELECT ID, $channel, $name, $type FROM Project WHERE Key=$key
+                        ON CONFLICT(DiscordChannelID) DO UPDATE SET
+                            ProjectID=(SELECT ID FROM Project WHERE Key=$key),
+                            Name=excluded.Name, Type=excluded.Type;
+                        """, ("$channel", channelId), ("$name", channelName), ("$type", type),
+                        ("$key", key));
+                }
+            }
             if (await Scalar("SELECT ServerID FROM Project WHERE Key=$key;", ("$key", key)) != serverId)
                 throw new InvalidOperationException("Project key already belongs to a different server.");
             foreach (var member in project.GetSection("MemberDiscordIds").GetChildren())
@@ -35,7 +62,6 @@ public sealed class ProjectProvisioning(DatabaseService database)
                     ON CONFLICT(UserID, ServerID) DO UPDATE SET LeftAt=NULL;
                     """, ("$user", userId), ("$server", serverId), ("$name", owner));
             }
-            // TODO: Show provisioned projects in Discord; persist category/channel IDs from the Discord setup flow.
             transaction.Commit();
         }
     }

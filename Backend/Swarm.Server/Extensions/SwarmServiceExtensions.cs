@@ -30,6 +30,7 @@ public static class SwarmServiceExtensions
         services.AddSingleton<WorkRequestRepository>();
         services.AddSingleton<ProjectProvisioning>();
         services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
+        services.AddSingleton<IWorkspaceDiscordPublisher, WorkspaceDiscordPublisher>();
         services.AddSingleton<WorkspaceService>();
 
         // Povezave in agenti.
