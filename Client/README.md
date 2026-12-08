@@ -227,8 +227,11 @@ After updating the connector, restart the shared service when it will not disrup
 
 ```bash
 dotnet run --project Backend/Swarm.Server.Tests
+Client/.venv/bin/python -m pip install -e Client
 Client/.venv/bin/python -m unittest discover -s Client/tests -v
 ```
+
+Run the Python suite from a venv with this checkout installed editable (`pip install -e Client`). The integration tests start `python -m swarm_client.cli` subprocesses, so a venv whose editable install points at another checkout or worktree tests that code instead. They are skipped, not failed, until `Backend/Swarm.Server.Tests` has been built.
 
 The tests exercise the real ASP.NET controllers, shared connector, and stdio MCP process using a Unix-socket WebSocket Codex fixture, a T3 CLI fixture and a Claude Channels protocol fixture, without Discord credentials or inference calls. They cover ownership, multiplexing, queue/inject races, duplicate requests, reconnect, cancellation, correlated results, chat history, channel/thread replies, and uncertain send handling. Discord REST checks use a fake HTTP handler to verify permission denials, private-thread membership, reply references, mentions, and history ordering. Test-only Discord endpoints are absent from production.
 
