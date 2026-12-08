@@ -18,7 +18,7 @@ from .harness import HarnessAdapter, HarnessError
 from .mcp_setup import SERVER_NAME, T3_SERVER_NAME, TOOLS, registration_command
 from .t3 import T3Adapter
 from .protocol import MAX_SESSIONS
-from .storage import Storage, backend_origin, read_json, write_json
+from .storage import Storage, backend_origin, read_json, stable_session_id, write_json
 from .workspace_tools import WORKSPACE_OPERATIONS, WORKSPACE_FIELDS
 
 if os.name == "nt":
@@ -37,6 +37,7 @@ class Connector:
         self.pairings = {}
         self.adapters: dict[object, HarnessAdapter] = {}
         self.t3_parents = {}
+        self.liveness_seconds = float(os.environ.get("SWARM_LIVENESS_SECONDS", "30"))
 
     async def post(self, origin, path, payload):
         async with self.http.post(origin + path, json=payload, allow_redirects=False) as response:
@@ -76,6 +77,11 @@ class Connector:
                 raise BackendError("disconnect_from_subagent_not_allowed")
             if harness == "claude" and identity.get("workspace") != session["workspace"]:
                 raise BackendError("claude_workspace_mismatch")
+            if harness == "claude":
+                # Lets the liveness monitor notice SessionEnd for this exact conversation.
+                session["claude_identity"] = str(identity_file(self.storage.home, request["hook_id"]))
+                if isinstance(identity.get("model"), str):
+                    session["registration"]["model"] = identity["model"][:100]
             if operation in {"claude-poll", "claude-reply"}:
                 return await self.claude_channel(link, session, request)
             if operation == "disconnect":
@@ -125,18 +131,7 @@ class Connector:
             return {**result, "status": session["state"], "mcp": session["mcp"]}
         if operation == "disconnect":
             async with link.lock:
-                session = link.sessions.pop(request["session_id"], None)
-                if session and session["registration"]["harness"] == "claude" and "claude" in self.adapters:
-                    channel = self.adapters["claude"].channels.pop(request["session_id"], None)
-                    if channel:
-                        await ClaudeAdapter.reset(channel)
-                if session and link.state == "connected":
-                    try:
-                        await link.request("session.unregister", {"sessionId": request["session_id"]})
-                    except (BackendError, TimeoutError, aiohttp.ClientError):
-                        # Close the transport so the backend cannot keep an orphan registration.
-                        if link.ws:
-                            await link.ws.close()
+                session = await self.drop_session(link, request["session_id"])
                 return {"status": "disconnected", "removed": session is not None}
         if operation == "sessions":
             return await link.request("session.list")
@@ -323,12 +318,11 @@ class Connector:
     async def connect_session(self, link, request):
         async with link.lock:
             harness_id = request.get("harness_session_id")
-            existing = next((s for s in link.sessions.values() if harness_id and
-                             s.get("harness_session_id") == harness_id and
-                             s["workspace"] == request["workspace"] and
-                             s["registration"]["harness"] == request["harness"] and
-                             s["registration"]["projectId"] == request["project"]), None)
             harness = request["harness"]
+            # A conversation's identity, not the connect call, determines its session ID, so a
+            # reconnect or a connector restart keeps defaults and history bound to the same row.
+            session_id = self.session_id_for(link, harness, harness_id) if harness_id else str(uuid.uuid4())
+            existing = link.sessions.get(session_id) if harness_id else None
             control_requested = bool(request.get("control"))
             socket = request.get("codex_socket")
             adapter_key = None
@@ -343,7 +337,6 @@ class Connector:
                 raise BackendError("session_limit")
             channel = None
             # Channel state contains local callbacks and must stay out of JSON responses.
-            session_id = existing["registration"]["sessionId"] if existing else str(uuid.uuid4())
             if harness == "claude":
                 channel = self.adapters["claude"].channels.setdefault(session_id, Channel()) if control_requested else None
                 if channel is None and "claude" in self.adapters:
@@ -351,7 +344,16 @@ class Connector:
                     if removed:
                         await ClaudeAdapter.reset(removed)
             control = control_requested and (harness != "claude" or self.adapters["claude"].available(channel))
+            model = await self.current_model(adapter_key, request) if control_requested else None
             if existing:
+                if existing["workspace"] != request["workspace"] or \
+                        existing["registration"]["projectId"] != request["project"]:
+                    # Same conversation, new project/workspace: update the one registration in place.
+                    existing["workspace"] = request["workspace"]
+                    existing["registration"]["projectId"] = request["project"]
+                    existing["registration"]["name"] = request["name"]
+                if model:
+                    existing["registration"]["model"] = model
                 if "control" in request:
                     existing["registration"]["control"] = control
                     existing["control_requested"] = control_requested
@@ -367,6 +369,7 @@ class Connector:
                 "registration": {
                     "sessionId": session_id, "name": request["name"], "projectId": request["project"],
                     "harness": harness, "mode": request["mode"], "control": control,
+                    **({"model": model} if model else {}),
                 },
                 "workspace": request["workspace"], "harness_session_id": harness_id,
                 "codex_socket": socket, "adapter_key": adapter_key, "control_requested": control_requested,
@@ -375,6 +378,73 @@ class Connector:
             link.sessions[session_id] = session
             await self.register_when_connected(link, session)
             return {"status": session["state"], "session": session}
+
+    def session_id_for(self, link, harness, native_id):
+        owner = self.storage.credentials.get(link.origin, {}).get("ownerId", "")
+        return stable_session_id(self.storage.config["machine_id"], owner, link.origin, harness, native_id)
+
+    async def current_model(self, adapter_key, request):
+        adapter = self.adapters.get(adapter_key)
+        if adapter is None:
+            return None
+        state = await self.inspect(adapter, {"harness_session_id": request.get("harness_session_id"),
+                                             "workspace": request["workspace"],
+                                             "registration": {"harness": request["harness"]}})
+        return state.get("model")
+
+    @staticmethod
+    async def inspect(adapter, session):
+        """Best effort: {"alive": True/False/None (unknown), "model": str|None}. Never raises."""
+        try:
+            async with asyncio.timeout(10):
+                state = await adapter.inspect(session)
+        except (HarnessError, TimeoutError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {"alive": None}
+        model = state.get("model")
+        if not (isinstance(model, str) and 0 < len(model) <= 100 and model.isprintable()):
+            state = {**state, "model": None}
+        return state
+
+    async def drop_session(self, link, session_id):
+        """Remove an ended conversation locally and from the backend (and so from Discord pickers)."""
+        session = link.sessions.pop(session_id, None)
+        if session is None:
+            return None
+        if session["registration"]["harness"] == "claude" and "claude" in self.adapters:
+            channel = self.adapters["claude"].channels.pop(session_id, None)
+            if channel:
+                await ClaudeAdapter.reset(channel)
+        if link.state == "connected":
+            try:
+                await link.request("session.unregister", {"sessionId": session_id})
+            except (BackendError, TimeoutError, aiohttp.ClientError):
+                # Close the transport so the backend cannot keep an orphan registration.
+                if link.ws:
+                    await link.ws.close()
+        return session
+
+    async def check_liveness(self):
+        """One pass: unregister conversations that ended, refresh models that changed."""
+        for link in list(self.links.values()):
+            for session in list(link.sessions.values()):
+                adapter = self.adapters.get(session.get("adapter_key"))
+                if not session.get("control_requested") or adapter is None:
+                    continue  # Registration-only sessions have no harness to ask.
+                state = await self.inspect(adapter, session)
+                async with link.lock:
+                    session_id = session["registration"]["sessionId"]
+                    if link.sessions.get(session_id) is not session:
+                        continue
+                    if state.get("alive") is False:
+                        await self.drop_session(link, session_id)
+                    elif state.get("model") and state["model"] != session["registration"].get("model"):
+                        session["registration"]["model"] = state["model"]
+                        await self.register_when_connected(link, session)
+
+    async def monitor_liveness(self):
+        while True:
+            await asyncio.sleep(self.liveness_seconds)
+            await self.check_liveness()
 
     async def attach_adapter(self, request):
         harness = request["harness"]
@@ -494,13 +564,15 @@ async def serve(home):
                     loop.add_signal_handler(sig, stopped.set)
             address = f"127.0.0.1:{port}" if os.name == "nt" else str(storage.socket)
             print(json.dumps({"status": "listening", "socket": address}), flush=True)
-            monitor = asyncio.create_task(connector.monitor_claude_channels())
+            monitors = [asyncio.create_task(connector.monitor_claude_channels()),
+                        asyncio.create_task(connector.monitor_liveness())]
             try:
                 async with server:
                     await stopped.wait()
             finally:
-                monitor.cancel()
-                await asyncio.gather(monitor, return_exceptions=True)
+                for monitor in monitors:
+                    monitor.cancel()
+                await asyncio.gather(*monitors, return_exceptions=True)
                 await asyncio.gather(*(link.close() for link in connector.links.values()))
                 await asyncio.gather(*(adapter.close() for adapter in connector.adapters.values()))
                 if os.name == "nt":

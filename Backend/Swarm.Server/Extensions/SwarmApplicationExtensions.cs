@@ -45,7 +45,10 @@ public static class SwarmApplicationExtensions
 
         app.UseWebSockets(new WebSocketOptions
         {
-            KeepAliveInterval = TimeSpan.FromMinutes(2)
+            // A connector that stops answering pings (sleep, network loss) is dropped within
+            // about a minute, so its sessions leave the Discord pickers instead of lingering.
+            KeepAliveInterval = TimeSpan.FromSeconds(30),
+            KeepAliveTimeout = TimeSpan.FromSeconds(30)
         });
 
         app.UseHttpsRedirection();
