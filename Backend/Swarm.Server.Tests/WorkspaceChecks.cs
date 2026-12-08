@@ -29,7 +29,9 @@ static class WorkspaceChecks
         var sessionId = Guid.NewGuid();
         await registry.RegisterAsync(connectionId, new("owner", "machine", "Laptop"),
             new(sessionId, "Agent", "alpha", "codex", "solo"));
-        var service = new WorkspaceService(registry, new WorkspaceRepository(database));
+        var fake = new FakeJira();
+        var service = new WorkspaceService(registry, new WorkspaceRepository(database),
+            new Swarm.Server.Jira.JiraTracker(database, fake.Client()));
         var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
         async Task<JsonElement> Call(string entity, string action, WorkspaceRequest request) =>
@@ -59,32 +61,6 @@ static class WorkspaceChecks
             "Schema upgrade preserves existing request history");
         Check(await Scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';") == 20,
             "All nineteen diagram tables and MachineCredential exist");
-        var epic = (await Call("initiative", "create", new(sessionId, Title: "Agent collaboration", BriefMarkdown: "Large goal"))).GetProperty("item");
-        long epicId = epic.GetProperty("id").GetInt64();
-        var feature = (await Call("work_item", "create", new(sessionId, Title: "Search 100%_ literally",
-            Type: "feature", InitiativeId: epicId))).GetProperty("item");
-        long featureId = feature.GetProperty("id").GetInt64();
-        Check(feature.GetProperty("initiativeTitle").GetString() == "Agent collaboration", "JOIN reads the epic title");
-        var issue = (await Call("work_item", "create", new(sessionId, Title: "Fix search", Type: "issue", InitiativeId: epicId))).GetProperty("item");
-        long issueId = issue.GetProperty("id").GetInt64();
-        var children = await Call("work_item", "list", new(sessionId, InitiativeId: epicId, Status: "open", Limit: 1));
-        Check(children.GetProperty("total").GetInt64() == 2 && children.GetProperty("items").GetArrayLength() == 1,
-            "An epic contains peer issues/features and lists are bounded");
-        long cursor = children.GetProperty("nextAfterId").GetInt64();
-        var secondPage = await Call("work_item", "list", new(sessionId, InitiativeId: epicId, Limit: 1, AfterId: cursor));
-        Check(secondPage.GetProperty("items")[0].GetProperty("id").GetInt64() == issueId &&
-            secondPage.GetProperty("nextAfterId").ValueKind == JsonValueKind.Null, "Stable pagination has no duplicate items");
-        var literal = await Call("work_item", "list", new(sessionId, Query: "%_"));
-        Check(literal.GetProperty("total").GetInt64() == 1, "Search escapes SQL LIKE wildcards");
-        var empty = await Call("work_item", "list", new(sessionId, Query: "' OR 1=1 --"));
-        Check(empty.GetProperty("items").GetArrayLength() == 0, "Search parameters remain data");
-        await Reject("initiative_has_work_items", () => Call("initiative", "delete", new(sessionId, Id: epicId, ExpectedVersion: 1)));
-        await Call("initiative", "update", new(sessionId, Id: epicId, Title: "Bigger goal", ExpectedVersion: 1));
-        await Reject("version_conflict_read_again", () => Call("initiative", "update", new(sessionId, Id: epicId, Title: "Stale", ExpectedVersion: 1)));
-        await Reject("invalid_workspace_request", () => Call("work_item", "create", new(sessionId, Title: "bad", Type: "epic")));
-        await Reject("invalid_workspace_request", () => Call("document", "create", new(sessionId, Title: "   ")));
-        await Reject("initiative_unavailable_in_project", () => Call("work_item", "create", new(sessionId, Title: "bad", Type: "issue", InitiativeId: 999999)));
-
         var doc = (await Call("document", "create", new(sessionId, Title: "Design", Markdown: "First revision"))).GetProperty("item");
         long documentId = doc.GetProperty("id").GetInt64();
         await Call("document", "update", new(sessionId, Id: documentId, Markdown: "Second revision", ExpectedVersion: 1));
@@ -101,39 +77,36 @@ static class WorkspaceChecks
         var outsiderId = Guid.NewGuid();
         await registry.RegisterAsync(connectionId, new("outsider", "machine", "Laptop"),
             new(outsiderId, "Outsider", "alpha", "codex", "solo"));
+        await Reject("project_unavailable_or_not_allowed", () => Call("document", "list", new(outsiderId)));
         await Reject("project_unavailable_or_not_allowed", () => Call("initiative", "list", new(outsiderId)));
         var betaId = Guid.NewGuid();
         await registry.RegisterAsync(connectionId, new("other", "machine", "Laptop"),
             new(betaId, "Other", "beta", "codex", "solo"));
-        long foreignEpic = (await Call("initiative", "create", new(betaId, Title: "Foreign"))).GetProperty("item").GetProperty("id").GetInt64();
-        await Reject("item_not_found", () => Call("initiative", "get", new(sessionId, Id: foreignEpic)));
-        await Reject("initiative_unavailable_in_project", () => Call("work_item", "update",
-            new(sessionId, Id: featureId, InitiativeId: foreignEpic, ExpectedVersion: 1)));
-
-        await Call("work_item", "update", new(sessionId, Id: featureId, Status: "verification", ClearInitiative: true, ExpectedVersion: 1));
-        var standalone = (await Call("work_item", "get", new(sessionId, Id: featureId))).GetProperty("item");
-        Check(standalone.GetProperty("initiativeTitle").ValueKind == JsonValueKind.Null, "LEFT JOIN preserves standalone work");
-        await Call("work_item", "delete", new(sessionId, Id: issueId, ExpectedVersion: 1));
-        await Call("initiative", "delete", new(sessionId, Id: epicId, ExpectedVersion: 2));
+        long foreignDocument = (await Call("document", "create", new(betaId, Title: "Foreign"))).GetProperty("item").GetProperty("id").GetInt64();
+        await Reject("item_not_found", () => Call("document", "get", new(sessionId, Id: foreignDocument)));
+        await Reject("invalid_workspace_request", () => Call("document", "create", new(sessionId, Title: "   ")));
+        await Reject("unknown_workspace_operation", () => Call("folder", "list", new(sessionId)));
         await Call("document", "delete", new(sessionId, Id: documentId, ExpectedVersion: 2));
         await Reject("item_not_found", () => Call("document", "get", new(sessionId, Id: documentId)));
-        Check(await Scalar("SELECT COUNT(*) FROM DocumentRevision;") == 2, "Soft deletion preserves document history");
-        Check(await Scalar("SELECT COUNT(*) FROM WorkItemEvent;") == 4, "Work-item creation, edit and delete are attributed events");
+        Check(await Scalar($"SELECT COUNT(*) FROM DocumentRevision WHERE DocumentID={documentId};") == 2, "Soft deletion preserves document history");
         Check(await Scalar("SELECT COUNT(*) FROM Thread;") == 0, "CRUD does not fabricate Discord threads");
 
         // A new repository connection reads stored rows, independent of previously returned local lists.
+        await Call("document", "create", new(sessionId, Title: "Kept"));
         var repository = new WorkspaceRepository(database);
         var local = (WorkspacePage)await repository.ExecuteAsync(registry.FindConnected(connectionId, sessionId)!,
-            "workspace.work_item.list", new(sessionId), default);
+            "workspace.document.list", new(sessionId), default);
         int originalCount = local.Items.Count;
         ((List<WorkspaceItem>)local.Items).Clear();
         var reloaded = (WorkspacePage)await repository.ExecuteAsync(registry.FindConnected(connectionId, sessionId)!,
-            "workspace.work_item.list", new(sessionId), default);
+            "workspace.document.list", new(sessionId), default);
         Check(originalCount == 1 && local.Items.Count == 0 && reloaded.Items.Count == 1, "Clear affects the disconnected list, not the database");
         await initializer.InitializeAsync();
-        Check(await Scalar("SELECT COUNT(*) FROM WorkItem;") == 2, "Repeated startup preserves data");
+        Check(await Scalar("SELECT COUNT(*) FROM Document;") == 3, "Repeated startup preserves data");
+        Check(await Scalar("SELECT COUNT(*) FROM pragma_table_info('Project') WHERE name='JiraProjectKey';") == 1,
+            "Projects can map to a Jira project");
         Check(await Scalar("SELECT COUNT(*) FROM pragma_foreign_key_check;") == 0, "No broken foreign keys");
-        Console.WriteLine("Workspace schema, hierarchy, CRUD, revision, pagination and authorization checks passed.");
+        Console.WriteLine("Workspace schema, document CRUD, revision, pagination and authorization checks passed.");
     }
 
     private static async Task SeedLegacyDatabaseAsync(DatabaseService database)

@@ -7,6 +7,7 @@ using Swarm.Server.Classi;
 using Swarm.Server.Connections;
 using Swarm.Server.Db;
 using Swarm.Server.Workspace;
+using Swarm.Server.Jira;
 using Swarm.Server.Db.Repositories;
 using Swarm.Server.Diagnostics;
 using DiscordBot.Commands;
@@ -31,6 +32,17 @@ public static class SwarmServiceExtensions
         services.AddSingleton<ProjectProvisioning>();
         services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
         services.AddSingleton<IWorkspaceDiscordPublisher, WorkspaceDiscordPublisher>();
+
+        // Jira Cloud tracker (initiatives = Epics, work items = issues). Unset JIRA_* only disables those tools.
+        services.AddSingleton(JiraOptions.From(configuration));
+        services.AddHttpClient<JiraClient>(client => client.Timeout = TimeSpan.FromSeconds(30))
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+            })
+            // The tracker is a singleton; pooled-connection rotation replaces handler rotation.
+            .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
+        services.AddSingleton<IIssueTracker, JiraTracker>();
         services.AddSingleton<WorkspaceService>();
 
         // Povezave in agenti.

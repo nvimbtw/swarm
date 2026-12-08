@@ -7,26 +7,21 @@ namespace Swarm.Server.Workspace;
 
 public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClient rest) : IWorkspaceDiscordPublisher
 {
-    public async Task AfterWriteAsync(long projectId, string entity, string action, long itemId, string title,
-        string? status, CancellationToken ct)
+    /// <summary>Only documents are published; Jira-backed initiatives and work items are not.</summary>
+    public async Task AfterDocumentWriteAsync(long projectId, string action, long documentId, string title,
+        CancellationToken ct)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
 
-        string table = entity switch
-        {
-            "initiative" => "Initiative",
-            "work_item" => "WorkItem",
-            _ => "Document"
-        };
         using var mapping = connection.CreateCommand();
-        mapping.CommandText = $"""
+        mapping.CommandText = """
             SELECT t.ID, t.DiscordThreadID
-            FROM {table} e
+            FROM Document e
             JOIN Thread t ON t.ID=e.ThreadID
             WHERE e.ID=$id AND e.ProjectID=$project;
             """;
-        mapping.Parameters.AddWithValue("$id", itemId);
+        mapping.Parameters.AddWithValue("$id", documentId);
         mapping.Parameters.AddWithValue("$project", projectId);
         await using var reader = await mapping.ExecuteReaderAsync(ct);
         long? threadRowId = null;
@@ -54,19 +49,13 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
             return;
         }
 
-        threadId ??= await EnsureThreadAsync(connection, projectId, entity, itemId, title, table, ct);
+        threadId ??= await EnsureThreadAsync(connection, projectId, documentId, title, ct);
         if (threadId is not ulong destination)
             return;
 
-        string prefix = entity switch
-        {
-            "initiative" => "Initiative",
-            "work_item" => "Work item",
-            _ => "Document"
-        };
         string content = action == "create"
-            ? $"{prefix} created: **{title}**"
-            : $"{prefix} updated: **{title}**" + (status is null ? "" : $" ({status})");
+            ? $"Document created: **{title}**"
+            : $"Document updated: **{title}**";
         await rest.SendMessageAsync(destination, new MessageProperties { Content = content }, cancellationToken: ct);
     }
 
@@ -101,8 +90,8 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
         {
             ulong? threadId = revision.ThreadId;
             if (threadId is null)
-                threadId = await EnsureThreadAsync(connection, projectId, "document", revision.DocumentId,
-                    revision.Title, "Document", ct);
+                threadId = await EnsureThreadAsync(connection, projectId, revision.DocumentId,
+                    revision.Title, ct);
             if (threadId is not ulong destination)
                 continue;
 
@@ -139,28 +128,16 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
         }
     }
 
-    private async Task<ulong?> EnsureThreadAsync(SqliteConnection connection, long projectId, string entity,
-        long itemId, string title, string table, CancellationToken ct)
+    private async Task<ulong?> EnsureThreadAsync(SqliteConnection connection, long projectId,
+        long documentId, string title, CancellationToken ct)
     {
-        string channelType = entity switch
-        {
-            "initiative" => "initiatives",
-            "work_item" => "work_item",
-            "document" => "docs",
-            _ => entity
-        };
         using var channel = connection.CreateCommand();
         channel.CommandText = """
             SELECT DiscordChannelID FROM Channel
-            WHERE ProjectID=$project AND (
-                ($entity='work_item' AND Type IN ('issue','feature'))
-                OR Name=$channelName
-            ) AND DiscordChannelID IS NOT NULL
+            WHERE ProjectID=$project AND Name='docs' AND DiscordChannelID IS NOT NULL
             ORDER BY ID LIMIT 1;
             """;
         channel.Parameters.AddWithValue("$project", projectId);
-        channel.Parameters.AddWithValue("$entity", entity);
-        channel.Parameters.AddWithValue("$channelName", channelType);
         var channelValue = await channel.ExecuteScalarAsync(ct);
         if (channelValue is not string channelIdText || !ulong.TryParse(channelIdText, out var channelId))
             return null;
@@ -186,9 +163,9 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
             ("$thread", thread.Id.ToString()), ct);
 
         using var attach = connection.CreateCommand();
-        attach.CommandText = $"UPDATE {table} SET ThreadID=$threadRow WHERE ID=$id;";
+        attach.CommandText = "UPDATE Document SET ThreadID=$threadRow WHERE ID=$id;";
         attach.Parameters.AddWithValue("$threadRow", threadRowId);
-        attach.Parameters.AddWithValue("$id", itemId);
+        attach.Parameters.AddWithValue("$id", documentId);
         await attach.ExecuteNonQueryAsync(ct);
         return thread.Id;
     }
