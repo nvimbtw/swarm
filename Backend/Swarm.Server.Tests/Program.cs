@@ -98,6 +98,8 @@ Check(commandNames.Contains("ping"), "Ping command must be discoverable");
 Check(commandNames.Contains("swarm-pair"), "Pairing command must be discoverable");
 Check(commandNames.Contains("agent"), "Agent command must be discoverable");
 Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be discoverable");
+Check(commandNames.Contains("work"), "Work command must be discoverable");
+Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -232,6 +234,8 @@ Check(reacted is ChatReacted { ChannelId: "456", MessageId: "5", Emoji: "👍" }
 Console.WriteLine("Pairing and session ownership checks passed.");
 await DiscordChatClientChecks.RunAsync();
 await WorkspaceChecks.RunAsync();
+await SessionLifecycleChecks.RunAsync();
+await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
 
 sealed class TestClock : TimeProvider

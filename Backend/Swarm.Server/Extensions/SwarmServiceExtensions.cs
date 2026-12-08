@@ -28,6 +28,7 @@ public static class SwarmServiceExtensions
         services.AddSingleton<CredentialRepository>();
         services.AddSingleton<SessionRepository>();
         services.AddSingleton<WorkRequestRepository>();
+        services.AddSingleton<WorkerDefaultRepository>();
         services.AddSingleton<ProjectProvisioning>();
         services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
         services.AddSingleton<IWorkspaceDiscordPublisher, WorkspaceDiscordPublisher>();
@@ -39,6 +40,7 @@ public static class SwarmServiceExtensions
         services.AddSingleton<PairingService>();
         services.AddSingleton<SessionRegistry>();
         services.AddSingleton<AgentRouter>();
+        services.AddSingleton<WorkerDefaults>();
         services.AddSingleton<IDiscordChat, DiscordChatClient>();
         services.AddSingleton<DiscordChatService>();
 

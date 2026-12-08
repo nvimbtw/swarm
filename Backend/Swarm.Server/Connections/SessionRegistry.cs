@@ -23,7 +23,7 @@ public sealed class SessionRegistry(SessionRepository data)
 
         await data.RegisterSessionAsync(identity, request, ct);
         var session = new RegisteredSession(request.SessionId, connectionId, identity, request.Name,
-            request.ProjectId, request.Harness, request.Mode, DateTimeOffset.UtcNow, request.Control);
+            request.ProjectId, request.Harness, request.Mode, DateTimeOffset.UtcNow, request.Control, request.Model);
         lock (_gate) _sessions[request.SessionId] = session;
         return session;
     }
@@ -113,6 +113,12 @@ public sealed class SessionRegistry(SessionRepository data)
         var peers = await data.GetSwarmPeersAsync(userId, ct);
         return candidates.Where(x => x.Identity.OwnerId == userId ||
             (x.Mode == "swarm" && peers.Contains((x.ProjectId, x.Identity.OwnerId)))).ToArray();
+    }
+
+    /// <summary>Whether any connector currently registers this session, regardless of who may use it.</summary>
+    public bool IsRegistered(Guid sessionId)
+    {
+        lock (_gate) return _sessions.ContainsKey(sessionId);
     }
 
     public RegisteredSession[] List(string ownerId)
