@@ -1,8 +1,9 @@
 import asyncio
 import contextlib
-import fcntl
 import json
+import os
 from pathlib import Path
+import secrets
 import signal
 import uuid
 
@@ -17,8 +18,13 @@ from .harness import HarnessAdapter, HarnessError
 from .mcp_setup import SERVER_NAME, TOOLS, registration_command
 from .t3 import T3Adapter
 from .protocol import MAX_SESSIONS
-from .storage import Storage, backend_origin, read_json
+from .storage import Storage, backend_origin, read_json, write_json
 from .workspace_tools import WORKSPACE_OPERATIONS, WORKSPACE_FIELDS
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 MAX_LOCAL_REQUEST_BYTES = 128 * 1024
 
@@ -43,7 +49,8 @@ class Connector:
                     "backends": [{"backend": origin, "state": link.state,
                                   "sessions": list(link.sessions.values())}
                                  for origin, link in self.links.items()]}
-        if request.get("auto") and operation in {"chat", "workspace", "mcp-status", "claude-poll", "claude-reply"}:
+        if request.get("auto") and operation in {
+                "chat", "workspace", "mcp-status", "claude-poll", "claude-reply", "disconnect"}:
             harness = request.get("harness", "codex")
             native_id = request.get("harness_session_id")
             if not native_id:
@@ -65,10 +72,14 @@ class Connector:
                 raise BackendError("claude_workspace_mismatch")
             if operation in {"claude-poll", "claude-reply"}:
                 return await self.claude_channel(link, session, request)
-            result = await self.session_tool(link, {**request, "session_id": session["registration"]["sessionId"]})
-            if operation == "mcp-status" and harness in {"claude", "t3"} and link.state == "connected":
-                self.mark_mcp_ready(session)
-            return result
+            if operation == "disconnect":
+                request = {**request, "backend": link.origin,
+                           "session_id": session["registration"]["sessionId"]}
+            else:
+                result = await self.session_tool(link, {**request, "session_id": session["registration"]["sessionId"]})
+                if operation == "mcp-status" and harness in {"claude", "t3"} and link.state == "connected":
+                    self.mark_mcp_ready(session)
+                return result
         origin = backend_origin(request["backend"])
         if operation == "pair-start":
             if len(self.pairings) >= 50:
@@ -358,6 +369,10 @@ class Connector:
         try:
             line = await asyncio.wait_for(reader.readline(), 10)
             request = json.loads(line)
+            if os.name == "nt":
+                supplied = request.pop("_auth", "")
+                if not isinstance(supplied, str) or not secrets.compare_digest(supplied, self.storage.auth_token):
+                    raise BackendError("unauthorized_local_client")
             result = await self.dispatch(request)
         except BackendError as error:
             result = {"status": "error", "error": str(error)}
@@ -380,23 +395,45 @@ async def serve(home):
     home = Path(home).expanduser().resolve()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     home.chmod(0o700)
-    # Lock before unlinking a socket, including sockets left behind by a crashed service.
     with (home / "connector.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                lock.seek(0, os.SEEK_END)
+                if lock.tell() == 0:
+                    lock.write("\0")
+                    lock.flush()
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
             raise BackendError("A connector is already running for this home directory.") from None
         storage = Storage(home)
-        storage.socket.unlink(missing_ok=True)
+        if os.name != "nt":
+            storage.socket.unlink(missing_ok=True)
+        else:
+            storage.endpoint.unlink(missing_ok=True)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http:
             connector = Connector(storage, http)
-            server = await asyncio.start_unix_server(connector.handle, path=storage.socket, limit=MAX_LOCAL_REQUEST_BYTES)
-            storage.socket.chmod(0o600)
+            if os.name == "nt":
+                server = await asyncio.start_server(connector.handle, "127.0.0.1", 0,
+                                                    limit=MAX_LOCAL_REQUEST_BYTES)
+                storage.auth_token = secrets.token_urlsafe(32)
+                port = server.sockets[0].getsockname()[1]
+                write_json(storage.endpoint, {"port": port, "token": storage.auth_token})
+            else:
+                server = await asyncio.start_unix_server(connector.handle, path=storage.socket,
+                                                         limit=MAX_LOCAL_REQUEST_BYTES)
+                storage.socket.chmod(0o600)
             stopped = asyncio.Event()
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, stopped.set)
-            print(json.dumps({"status": "listening", "socket": str(storage.socket)}), flush=True)
+                if os.name == "nt":
+                    signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stopped.set))
+                else:
+                    loop.add_signal_handler(sig, stopped.set)
+            address = f"127.0.0.1:{port}" if os.name == "nt" else str(storage.socket)
+            print(json.dumps({"status": "listening", "socket": address}), flush=True)
             monitor = asyncio.create_task(connector.monitor_claude_channels())
             try:
                 async with server:
@@ -406,4 +443,7 @@ async def serve(home):
                 await asyncio.gather(monitor, return_exceptions=True)
                 await asyncio.gather(*(link.close() for link in connector.links.values()))
                 await asyncio.gather(*(adapter.close() for adapter in connector.adapters.values()))
-                storage.socket.unlink(missing_ok=True)
+                if os.name == "nt":
+                    storage.endpoint.unlink(missing_ok=True)
+                else:
+                    storage.socket.unlink(missing_ok=True)

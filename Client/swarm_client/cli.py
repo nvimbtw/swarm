@@ -8,11 +8,18 @@ import sys
 import uuid
 
 from .harness import IDENTITY_ENV
-from .storage import backend_origin, project_settings, write_json
+from .storage import backend_origin, project_settings, read_json, write_json
 
 
 async def rpc(home, request):
-    reader, writer = await asyncio.open_unix_connection(str(home / "connector.sock"), limit=1024 * 1024)
+    if os.name == "nt":
+        endpoint = read_json(home / "connector.json", {})
+        if not isinstance(endpoint, dict) or not isinstance(endpoint.get("port"), int) or not endpoint.get("token"):
+            raise OSError("Connector is not running.")
+        reader, writer = await asyncio.open_connection("127.0.0.1", endpoint["port"], limit=1024 * 1024)
+        request = {**request, "_auth": endpoint["token"]}
+    else:
+        reader, writer = await asyncio.open_unix_connection(str(home / "connector.sock"), limit=1024 * 1024)
     try:
         writer.write((json.dumps(request, ensure_ascii=False) + "\n").encode())
         await writer.drain()
@@ -115,7 +122,7 @@ async def execute(args, parser):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Local Swarm connector (Linux/macOS)")
+    parser = argparse.ArgumentParser(description="Local Swarm connector")
     parser.add_argument("--home", default=os.environ.get("SWARM_HOME", str(Path.home() / ".swarm")))
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="Run the shared local service in the foreground")

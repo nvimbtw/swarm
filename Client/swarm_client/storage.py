@@ -50,6 +50,7 @@ class Storage:
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.home.chmod(0o700)
         self.socket = self.home / "connector.sock"
+        self.endpoint = self.home / "connector.json"
         self.config = read_json(self.home / "config.json", {})
         if not self.config:
             self.config = {"version": 1, "machine_id": str(uuid.uuid4()),
