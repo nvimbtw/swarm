@@ -17,7 +17,7 @@ public sealed class SetupWorkerCommand(SessionRegistry sessions, WorkerDefaults 
             WorkerScope scope)
     {
         var user = Context.User.Id.ToString();
-        var selected = SessionAutocompleteChoices.Resolve(sessions.Available(user), session);
+        var selected = SessionAutocompleteChoices.Resolve(await sessions.AvailableAsync(user), session);
         if (selected is null)
         {
             await ReplyAsync(Guid.TryParse(session, out _)
@@ -37,9 +37,12 @@ public sealed class SetupWorkerCommand(SessionRegistry sessions, WorkerDefaults 
     {
         var user = Context.User.Id.ToString();
         var (here, everywhere) = await defaults.GetAsync(user, Context.Channel.Id);
+        var descriptions = new Dictionary<Guid, string>();
+        foreach (var entry in new[] { here, everywhere })
+            if (entry is not null) descriptions[entry.SessionId] = await defaults.DescribeAsync(user, entry);
         string Line(string label, Swarm.Server.Db.Repositories.WorkerDefaultEntry? entry, bool used) => entry is null
             ? $"• **{label}:** not set"
-            : $"• **{label}:** `{WorkerDefaults.Safe(entry.SessionName)}` ({defaults.Describe(user, entry)})" +
+            : $"• **{label}:** `{WorkerDefaults.Safe(entry.SessionName)}` ({descriptions[entry.SessionId]})" +
               (used ? " ← used by `/work`" : "");
         await ReplyAsync(string.Join('\n',
             "Your default workers:",

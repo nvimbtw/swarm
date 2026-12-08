@@ -13,7 +13,7 @@ public enum WorkerScope
 public enum WorkerResolutionStatus { Ready, NoDefault, Offline, NotAllowed }
 
 public sealed record WorkerResolution(WorkerResolutionStatus Status, WorkerScope? Scope = null,
-    string? Name = null, RegisteredSession? Session = null)
+    string? Name = null, RegisteredSession? Session = null, SessionAccess? Access = null)
 {
     /// <summary>Why nothing was sent, for every status except <see cref="WorkerResolutionStatus.Ready"/>.</summary>
     public string Explanation => Status switch
@@ -26,9 +26,14 @@ public sealed record WorkerResolution(WorkerResolutionStatus Status, WorkerScope
             "Reconnect it, or change it with `/setup-worker set`." + FallthroughNote,
         WorkerResolutionStatus.NotAllowed =>
             $"Not sent: your default worker `{WorkerDefaults.Safe(Name)}` {ScopeLabel} is connected but no longer " +
-            "accepts your prompts. Change it with `/setup-worker set`." + FallthroughNote,
+            "accepts your prompts. " + SwarmReason + "Change it with `/setup-worker set`." + FallthroughNote,
         _ => ""
     };
+
+    // Swarm refusals name the project and why (not a member / project not set up); Solo stays generic.
+    private string SwarmReason => Access?.Result is SessionAccessResult.NotProjectMember or SessionAccessResult.ProjectNotSetUp
+        ? Access.Explanation + " "
+        : "";
 
     private string ScopeLabel => Scope == WorkerScope.Here ? "(set for this channel)" : "(set for everywhere)";
 
@@ -60,15 +65,16 @@ public sealed class WorkerDefaults(WorkerDefaultRepository data, SessionRegistry
         var (here, everywhere) = await GetAsync(userId, channelId, ct);
         var (entry, scope) = here is not null ? (here, WorkerScope.Here) : (everywhere, WorkerScope.Everywhere);
         if (entry is null) return new(WorkerResolutionStatus.NoDefault);
-        var session = registry.FindAvailable(userId, entry.SessionId);
-        if (session is not null) return new(WorkerResolutionStatus.Ready, scope, session.Name, session);
+        // Same server-side Solo/Swarm decision as /agent; AgentRouter rechecks it on delivery.
+        var access = await registry.CheckAccessAsync(userId, entry.SessionId, ct);
+        if (access.Allowed) return new(WorkerResolutionStatus.Ready, scope, access.Session!.Name, access.Session);
         return new(registry.IsRegistered(entry.SessionId) ? WorkerResolutionStatus.NotAllowed : WorkerResolutionStatus.Offline,
-            scope, entry.SessionName);
+            scope, entry.SessionName, Access: access);
     }
 
     /// <summary>"online", "offline" or "not available to you" for <c>/setup-worker show</c>.</summary>
-    public string Describe(string userId, WorkerDefaultEntry entry) =>
-        registry.FindAvailable(userId, entry.SessionId) is not null ? "online"
+    public async Task<string> DescribeAsync(string userId, WorkerDefaultEntry entry, CancellationToken ct = default) =>
+        await registry.FindAvailableAsync(userId, entry.SessionId, ct) is not null ? "online"
         : registry.IsRegistered(entry.SessionId) ? "connected, but not available to you" : "offline";
 
     public static string Safe(string? name) => (name ?? "").Replace("`", "'");

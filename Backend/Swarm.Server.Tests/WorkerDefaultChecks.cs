@@ -43,7 +43,7 @@ static class WorkerDefaultChecks
         var shownElsewhere = await defaults.GetAsync("owner", elsewhere);
         Check(shownElsewhere.Here is null && shownElsewhere.Everywhere?.SessionId == codex.SessionId,
             "A channel default only applies to its own channel");
-        Check(defaults.Describe("owner", shown.Here!) == "online", "Show reports a connected default as online");
+        Check(await defaults.DescribeAsync("owner", shown.Here!) == "online", "Show reports a connected default as online");
         Check((await defaults.GetAsync("stranger", thread)) is (null, null), "Defaults are per user");
 
         // Resolution order: channel/thread first, then personal.
@@ -75,7 +75,7 @@ static class WorkerDefaultChecks
             "An offline thread default does not fall through to the online personal default");
         Check(offline.Explanation.Contains("Swarm-codex") && offline.Explanation.Contains("offline"),
             "The error names the offline default worker");
-        Check(defaults.Describe("owner", (await defaults.GetAsync("owner", thread)).Here!) == "offline",
+        Check(await defaults.DescribeAsync("owner", (await defaults.GetAsync("owner", thread)).Here!) == "offline",
             "Show reports a disconnected default as offline");
 
         // Offline personal default: error, never another connected session.
