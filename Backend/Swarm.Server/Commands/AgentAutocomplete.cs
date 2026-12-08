@@ -21,9 +21,10 @@ public static class SessionAutocompleteChoices
 
 public sealed class AgentSessionAutocomplete(SessionRegistry registry) : IAutocompleteProvider<AutocompleteInteractionContext>
 {
-    public ValueTask<IEnumerable<ApplicationCommandOptionChoiceProperties>?> GetChoicesAsync(
+    // Only offer sessions the caller may prompt; the server-side check in AgentRouter stays authoritative.
+    public async ValueTask<IEnumerable<ApplicationCommandOptionChoiceProperties>?> GetChoicesAsync(
         ApplicationCommandInteractionDataOption option, AutocompleteInteractionContext context) =>
-        new(SessionAutocompleteChoices.FromSessions(registry.Available(context.User.Id.ToString()), option.Value));
+        SessionAutocompleteChoices.FromSessions(await registry.AvailableAsync(context.User.Id.ToString()), option.Value);
 }
 
 public sealed class OwnedSessionAutocomplete(SessionRegistry registry) : IAutocompleteProvider<AutocompleteInteractionContext>

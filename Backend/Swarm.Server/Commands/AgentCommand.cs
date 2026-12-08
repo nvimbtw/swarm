@@ -22,13 +22,27 @@ public sealed class AgentCommand(AgentRouter agents, SessionRegistry sessions) :
             AutocompleteProviderType = typeof(AgentDeliveryAutocomplete), MaxLength = 10)]
             string delivery = "queue")
     {
+        // Refuse privately before the public deferred reply, so only the caller sees why.
+        // AgentRouter repeats this check authoritatively when the prompt is delivered.
+        var access = Guid.TryParse(session, out var sessionId)
+            ? await sessions.CheckAccessAsync(Context.User.Id.ToString(), sessionId)
+            : new SessionAccess(SessionAccessResult.Unavailable);
+        if (!access.Allowed)
+        {
+            await RespondAsync(InteractionCallback.Message(new InteractionMessageProperties
+            {
+                Content = access.Explanation,
+                Flags = MessageFlags.Ephemeral,
+                AllowedMentions = AllowedMentionsProperties.None
+            }));
+            return;
+        }
+        var selected = access.Session!;
+
         await RespondAsync(InteractionCallback.DeferredMessage());
         string content;
         try
         {
-            if (!Guid.TryParse(session, out var sessionId)) throw new AgentRequestException("choose_a_connected_session");
-            var selected = sessions.FindAvailable(Context.User.Id.ToString(), sessionId)
-                ?? throw new AgentRequestException("session_unavailable_or_not_allowed");
             // Create a visible receipt before delivery: even an instant completion
             // can reply to the exact prompt, and everyone in the conversation has context.
             var receipt = await ModifyResponseAsync(message =>
