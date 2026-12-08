@@ -183,6 +183,11 @@ class CodexTests(unittest.IsolatedAsyncioTestCase):
         after = len([c for c in self.calls() if c["method"] == "thread/resume"])
         self.assertEqual(before, after)
 
+    async def test_inspect_reports_model_and_treats_an_unloaded_thread_as_ended(self):
+        self.assertEqual(await self.adapter.inspect(self.session), {"alive": True, "model": "test-model"})
+        (self.root / "unloaded").touch()
+        self.assertEqual(await self.adapter.inspect(self.session), {"alive": False})
+
     async def test_custom_socket_and_absent_daemon(self):
         rpc = CodexRpc(str(self.daemon.socket))
         try:

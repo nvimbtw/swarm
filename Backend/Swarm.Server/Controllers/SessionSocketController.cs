@@ -116,6 +116,7 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
                                 !PairingController.Valid(registration.Name, 80) ||
                                 !PairingController.Valid(registration.ProjectId, 100) ||
                                 !PairingController.Valid(registration.Harness, 40) ||
+                                (registration.Model is not null && !PairingController.Valid(registration.Model, 100)) ||
                                 registration.Mode is not ("solo" or "swarm")) throw new JsonException("Invalid session");
                             await Send(new
                             {

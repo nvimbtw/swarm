@@ -23,7 +23,7 @@ public sealed class SessionRegistry(SessionRepository data)
 
         await data.RegisterSessionAsync(identity, request, ct);
         var session = new RegisteredSession(request.SessionId, connectionId, identity, request.Name,
-            request.ProjectId, request.Harness, request.Mode, DateTimeOffset.UtcNow, request.Control);
+            request.ProjectId, request.Harness, request.Mode, DateTimeOffset.UtcNow, request.Control, request.Model);
         lock (_gate) _sessions[request.SessionId] = session;
         return session;
     }

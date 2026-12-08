@@ -228,6 +228,7 @@ Check(reacted is ChatReacted { ChannelId: "456", MessageId: "5", Emoji: "👍" }
 Console.WriteLine("Pairing and session ownership checks passed.");
 await DiscordChatClientChecks.RunAsync();
 await WorkspaceChecks.RunAsync();
+await SessionLifecycleChecks.RunAsync();
 
 sealed class TestClock : TimeProvider
 {

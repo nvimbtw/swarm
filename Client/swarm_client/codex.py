@@ -46,6 +46,19 @@ class CodexAdapter:
         await self.rpc.call("thread/resume", {"threadId": thread_id, "excludeTurns": True})
         self.rpc.watched.add(thread_id)
 
+    async def inspect(self, session):
+        """An unloaded (or unknown) thread has ended on this daemon; transport failures are unknown."""
+        await self.rpc.connect()
+        try:
+            thread = (await self.rpc.call("thread/read", {"threadId": session["harness_session_id"]}))["thread"]
+        except CodexError as error:
+            if error.rpc_message and "not found" in error.rpc_message.lower():
+                return {"alive": False}
+            raise
+        if thread.get("status", {}).get("type") == "notLoaded":
+            return {"alive": False}
+        return {"alive": True, "model": thread.get("model")}
+
     async def describe(self, session):
         await self.attach(session)
         thread = (await self.rpc.call("thread/read", {"threadId": session["harness_session_id"]}))["thread"]
