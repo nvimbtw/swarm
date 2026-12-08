@@ -189,15 +189,17 @@ Reconnect restores live registrations after transport loss, with backoff up to a
 
 ## Manage Jira issues and documents
 
-The same MCP connection exposes thirteen workspace tools:
+The same MCP connection exposes fifteen workspace tools:
 
 | Resource | Tools |
 | --- | --- |
-| Initiatives (Jira Epics) | `initiative_create`, `initiative_get`, `initiative_update`, `initiative_list` |
-| Work items (other Jira issues) | `work_item_create`, `work_item_get`, `work_item_update`, `work_item_list` |
+| Initiatives (Jira Epics) | `initiative_create`, `initiative_get`, `initiative_update`, `initiative_list`, `initiative_thread` |
+| Work items (other Jira issues) | `work_item_create`, `work_item_get`, `work_item_update`, `work_item_list`, `work_item_thread` |
 | Documents (stored in Swarm) | `document_create`, `document_get`, `document_update`, `document_delete`, `document_list` |
 
 Initiatives and work items live in the Jira project mapped to the session's Swarm project and are addressed by Jira keys such as `SWARM-12`. For example, create an initiative, then call `work_item_create(summary="Implement search", type="Story", labels=["size:s"], initiative_key="SWARM-3")`. `type` is any issue type the Jira project offers (default `Task`); an invalid type returns the valid ones. List an epic's open children with `work_item_list(initiative_key="SWARM-3", open_only=True)`. Statuses are the Jira workflow's own (`status="In Review"`); an unreachable status returns the reachable ones. There are no delete tools for Jira issues: people delete them in Jira. Jira lists use `query` (Jira word search on summaries), `limit` (1–20) and `page_token` (pass the returned `nextPageToken`). Jira edits apply directly, without `expected_version`.
+
+Each issue has at most one Discord thread, a post in the project's `#jira` forum. `work_item_thread(key="SWARM-12")` (or `initiative_thread` for an Epic) returns it, creating it the first time, with `thread.threadId` and `thread.url`; `created` is false when it already existed. Use the thread ID with `discord_send_message` to discuss the issue there. Its embed (status, type, assignee, labels, epic) and forum tags update by themselves after every Jira write and every change made in Jira, so there is no need to post status updates to mirror Jira. If Discord fails after a successful Jira write, the write still returns normally; the embed is repaired on the next update.
 
 Document lists accept `query` for literal title search, `limit` and `after_id` (pass the returned `nextAfterId`), and return `items`, `total` and `nextAfterId`. Document reads include `version`; updates and deletes require it as `expected_version`. On a version conflict, reread before reconciling. Document updates append revisions; deletes preserve history.
 

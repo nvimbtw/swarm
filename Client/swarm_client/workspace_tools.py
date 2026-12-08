@@ -1,7 +1,8 @@
 """Project work tools. Session, project and author identity come from the attachment.
 
 Initiatives (Jira Epics) and work items (other Jira issues) live in the project's Jira and are
-addressed by Jira keys. Documents stay in Swarm: versioned and published to Discord.
+addressed by Jira keys. Each issue has at most one Discord thread (a post in the project's #jira
+forum) whose embed the backend keeps up to date. Documents stay in Swarm: versioned and published to Discord.
 """
 from typing import Annotated
 
@@ -27,13 +28,16 @@ PageToken = Annotated[str, Field(min_length=1, max_length=4096)]
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+# Creates at most one Discord thread per issue and returns it on later calls.
+THREAD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 
 # Shared with the connector allowlist and native MCP readiness checks. Jira-backed entities have
-# no delete: Jira deletes are permanent, so people delete issues in Jira itself.
+# no delete: Jira deletes are permanent, so people delete issues in Jira itself. "thread" posts to
+# Discord but never writes Jira, so it is safe to call again.
 WORKSPACE_ACTIONS = {
-    "initiative": ("create", "get", "update", "list"),
-    "work_item": ("create", "get", "update", "list"),
+    "initiative": ("create", "get", "update", "list", "thread"),
+    "work_item": ("create", "get", "update", "list", "thread"),
     "document": ("create", "get", "update", "delete", "list"),
 }
 WORKSPACE_ENTITIES = tuple(WORKSPACE_ACTIONS)
@@ -92,6 +96,15 @@ def register_workspace_tools(server, call):
         return await execute("initiative", "list", ctx, query=query or None, openOnly=open_only or None,
                              limit=limit, pageToken=page_token)
 
+    @server.tool(annotations=THREAD)
+    async def initiative_thread(key: IssueKey, ctx: Context) -> dict:
+        """Get or create the initiative's (Epic's) Discord thread: its post in the project's #jira forum.
+
+        Returns thread.url for sharing; created=false when it already had one. Its embed updates by itself
+        after every Jira change, so don't post status updates there just to mirror Jira.
+        """
+        return await execute("initiative", "thread", ctx, key=key)
+
     @server.tool(annotations=WRITE)
     async def work_item_create(summary: Summary, ctx: Context, type: JiraName = "Task",
                                description_markdown: Description = "", labels: Labels | None = None,
@@ -143,6 +156,16 @@ def register_workspace_tools(server, call):
         return await execute("work_item", "list", ctx, query=query or None, type=type, status=status,
                              initiativeKey=initiative_key, openOnly=open_only or None, limit=limit,
                              pageToken=page_token)
+
+    @server.tool(annotations=THREAD)
+    async def work_item_thread(key: IssueKey, ctx: Context) -> dict:
+        """Get or create the Jira issue's Discord thread: its post in the project's #jira forum.
+
+        Use it to discuss an issue with people in Discord (then discord_send_message to thread.threadId).
+        Returns thread.url; created=false when it already had one. Its embed (status, type, assignee,
+        labels, epic) updates by itself after every Jira change.
+        """
+        return await execute("work_item", "thread", ctx, key=key)
 
     @server.tool(annotations=WRITE)
     async def document_create(title: Title, ctx: Context, markdown: Markdown = "") -> dict:

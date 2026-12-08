@@ -145,6 +145,7 @@ class SessionToolRequestTests(unittest.IsolatedAsyncioTestCase):
     async def test_jira_backed_items_have_no_delete_operation(self):
         self.assertIn("document_delete", WORKSPACE_TOOLS)
         self.assertFalse({"initiative_delete", "work_item_delete"} & WORKSPACE_TOOLS)
+        self.assertTrue({"initiative_thread", "work_item_thread"} <= WORKSPACE_TOOLS)
         link = SimpleNamespace(sessions={"one": {"state": "registered", "registration": {"sessionId": "one"}}},
             request=AsyncMock())
         for kind in ("workspace.initiative.delete", "workspace.work_item.delete"):
@@ -605,6 +606,22 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await tool("work_item_get", key=feature["key"]))["item"]["status"], "In Review")
                 unlinked = (await tool("work_item_update", key=issue["key"], clear_initiative=True))["item"]
                 self.assertIsNone(unlinked["parent"])
+
+                # Each issue has one Discord thread: a post in the project's #jira forum (a fake Discord here).
+                self.assertTrue(tools["work_item_thread"].annotations.idempotentHint)
+                self.assertEqual(set(tools["work_item_thread"].inputSchema["properties"]), {"key"})
+                thread = await tool("work_item_thread", key=feature["key"])
+                self.assertTrue(thread["thread"]["created"])
+                self.assertTrue(thread["thread"]["forumPost"])
+                self.assertTrue(thread["thread"]["url"].startswith("https://discord.com/channels/1/"))
+                self.assertEqual(thread["item"]["key"], feature["key"])
+                again = await tool("work_item_thread", key=feature["key"])
+                self.assertFalse(again["thread"]["created"])
+                self.assertEqual(again["thread"]["threadId"], thread["thread"]["threadId"])
+                self.assertTrue((await tool("initiative_thread", key=epic["key"]))["thread"]["created"])
+                wrong_kind = await mcp.call_tool("work_item_thread", {"key": epic["key"]})
+                self.assertTrue(wrong_kind.isError)
+                self.assertIn("is_an_initiative", wrong_kind.content[0].text)
 
                 document = (await tool("document_create", title="API design", markdown="# Initial"))["item"]
                 document = (await tool("document_update", id=document["id"], expected_version=1,

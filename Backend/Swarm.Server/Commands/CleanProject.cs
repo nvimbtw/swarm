@@ -89,13 +89,20 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
                 continue;
             }
 
-            if (channel is not TextGuildChannel textChannel || textChannel.ParentId != categoryId)
+            // The #jira forum is not a text channel; deleting it deletes its issue posts too.
+            ulong? parentId = channel switch
+            {
+                TextGuildChannel text => text.ParentId,
+                ForumGuildChannel forum => forum.ParentId,
+                _ => null
+            };
+            if (parentId != categoryId)
             {
                 skippedChannels++;
                 continue;
             }
 
-            await textChannel.DeleteAsync(null, default);
+            await rest.DeleteChannelAsync(channelId);
             deletedChannels++;
         }
 
@@ -117,8 +124,7 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
         {
             cleanup.Transaction = transaction;
             cleanup.CommandText = """
-                UPDATE Initiative SET ThreadID=NULL WHERE ProjectID=$project;
-                UPDATE WorkItem SET ThreadID=NULL WHERE ProjectID=$project;
+                DELETE FROM IssueThread WHERE ProjectID=$project;
                 UPDATE Document SET ThreadID=NULL WHERE ProjectID=$project;
                 UPDATE Thread SET DeletedAt=COALESCE(DeletedAt, $now)
                 WHERE ChannelID IN (SELECT ID FROM Channel WHERE ProjectID=$project);

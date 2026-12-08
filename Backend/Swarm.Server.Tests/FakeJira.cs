@@ -50,6 +50,9 @@ sealed class FakeJira : HttpMessageHandler
 
     public int IssueCount { get { lock (gate) return issues.Count; } }
 
+    /// <summary>Simulates a person deleting the issue directly in Jira.</summary>
+    public bool Delete(string key) { lock (gate) return issues.Remove(key); }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         string? body = request.Content is null ? null : await request.Content.ReadAsStringAsync(ct);
@@ -74,7 +77,9 @@ sealed class FakeJira : HttpMessageHandler
             if ((match = Regex.Match(path, @"^rest/api/3/issue/([^/]+)(/transitions)?$")).Success)
             {
                 string key = match.Groups[1].Value;
-                if (!issues.TryGetValue(key, out var issue))
+                // Jira accepts an issue id wherever it accepts a key (webhooks refetch by id).
+                if (!issues.TryGetValue(key, out var issue) &&
+                    (issue = issues.Values.FirstOrDefault(i => i["id"]!.GetValue<string>() == key)) is null)
                     return Error(HttpStatusCode.NotFound, ["Issue does not exist or you do not have permission to see it."]);
                 bool transitions = match.Groups[2].Success;
                 if (request.Method == HttpMethod.Get && !transitions) return Json(HttpStatusCode.OK, Render(issue));

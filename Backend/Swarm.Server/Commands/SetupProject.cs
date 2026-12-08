@@ -3,14 +3,38 @@ using NetCord;
 using NetCord.Rest;
 using NetCord.Services.ApplicationCommands;
 using Swarm.Server.Db;
+using Swarm.Server.Db.Repositories;
+using Swarm.Server.Issues;
 
 namespace DiscordBot.Commands;
 
 public sealed class SetupProject(DatabaseService database) : ApplicationCommandModule<ApplicationCommandContext>
 {
+    public const string UpsertProjectSql = """
+        INSERT INTO Project (ServerID, Key, Name, DiscordCategoryID, RepositoryURL, JiraProjectKey)
+        SELECT ID, $key, $name, $category, $repository, $jira FROM Server WHERE DiscordGuildID=$guild
+        ON CONFLICT(Key) DO UPDATE SET
+            Name=excluded.Name,
+            DiscordCategoryID=excluded.DiscordCategoryID,
+            RepositoryURL=COALESCE(excluded.RepositoryURL, Project.RepositoryURL),
+            JiraProjectKey=COALESCE(excluded.JiraProjectKey, Project.JiraProjectKey);
+        """;
+
+    // Seznam kanalov. Every Jira issue is one post in the #jira forum (see IssueThreadService).
+    public static readonly (string Name, string Type, ChannelType DiscordType)[] Channels =
+    {
+        ("initiatives", "initiatives", ChannelType.TextGuildChannel),
+        (IssueThreadService.ForumName, IssueThreadService.ForumType, ChannelType.ForumGuildChannel),
+        ("prs", "pr", ChannelType.TextGuildChannel),
+        ("docs", "docs", ChannelType.TextGuildChannel),
+        ("stats", "stats", ChannelType.TextGuildChannel)
+    };
+
     [SlashCommand("setup-project", "Setup a Discord server for future development")]
     public async Task Execute(string ProjectName, string? ProjectKey = null,
-        string? RepositoryUrl = null)
+        string? RepositoryUrl = null,
+        [SlashCommandParameter(Name = "jira-project", Description = "Jira project key for issues, such as SWARM")]
+        string? JiraProject = null)
     {
         if (Context.Guild is null)
         {
@@ -23,6 +47,14 @@ public sealed class SetupProject(DatabaseService database) : ApplicationCommandM
         }
 
         await RespondAsync(InteractionCallback.DeferredMessage());
+
+        string? jiraProjectKey = ProjectProvisioning.NormalizeJiraProjectKey(JiraProject);
+        if (JiraProject is not null && jiraProjectKey is null)
+        {
+            await ModifyResponseAsync(message =>
+                message.Content = "`jira-project` must be a Jira project key, such as `SWARM`.");
+            return;
+        }
 
         ulong guildId = Context.Guild.Id;
         string key = string.IsNullOrWhiteSpace(ProjectKey)
@@ -52,34 +84,16 @@ public sealed class SetupProject(DatabaseService database) : ApplicationCommandM
             INSERT INTO Server (DiscordGuildID, Name) VALUES ($guild, $name)
             ON CONFLICT(DiscordGuildID) DO UPDATE SET Name=excluded.Name;
             """, ("$guild", guildId.ToString()), ("$name", Context.Guild.Name));
-        await ExecuteDatabase("""
-            INSERT INTO Project (ServerID, Key, Name, DiscordCategoryID, RepositoryURL)
-            SELECT ID, $key, $name, $category, $repository FROM Server WHERE DiscordGuildID=$guild
-            ON CONFLICT(Key) DO UPDATE SET
-                Name=excluded.Name,
-                DiscordCategoryID=excluded.DiscordCategoryID,
-                RepositoryURL=COALESCE(excluded.RepositoryURL, Project.RepositoryURL);
-            """, ("$guild", guildId.ToString()), ("$key", key), ("$name", ProjectName),
+        await ExecuteDatabase(UpsertProjectSql, ("$guild", guildId.ToString()), ("$key", key), ("$name", ProjectName),
             ("$category", category.Id.ToString()),
-            ("$repository", (object?)RepositoryUrl));
-
-        // Seznam kanalov
-        (string Name, string Type)[] channels =
-        {
-            ("initiatives", "initiatives"),
-            ("issues", "issue"),
-            ("features", "feature"),
-            ("prs", "pr"),
-            ("docs", "docs"),
-            ("stats", "stats")
-        };
+            ("$repository", (object?)RepositoryUrl), ("$jira", jiraProjectKey));
 
         // Ustvari kanale znotraj kategorije
-        foreach(var (channelName, channelType) in channels)
+        foreach(var (channelName, channelType, discordType) in Channels)
         {
             var channel = new GuildChannelProperties(
                 channelName,
-                ChannelType.TextGuildChannel
+                discordType
             );
 
             channel.ParentId = category.Id;

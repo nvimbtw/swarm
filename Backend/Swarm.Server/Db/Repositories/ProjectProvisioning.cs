@@ -3,6 +3,13 @@ namespace Swarm.Server.Db.Repositories;
 /// <summary>Trusted server configuration provisions projects and guild membership, never MCP arguments.</summary>
 public sealed class ProjectProvisioning(DatabaseService database)
 {
+    /// <summary>Upper-cased Jira project key, or null when the value is missing or not a key.</summary>
+    public static string? NormalizeJiraProjectKey(string? value)
+    {
+        string? key = value?.Trim().ToUpperInvariant();
+        return key is not null && System.Text.RegularExpressions.Regex.IsMatch(key, "^[A-Z][A-Z0-9_]{0,99}$") ? key : null;
+    }
+
     public async Task ApplyAsync(IConfiguration configuration)
     {
         foreach (var project in configuration.GetSection("Workspace:Projects").GetChildren())
@@ -12,8 +19,8 @@ public sealed class ProjectProvisioning(DatabaseService database)
             string name = project["Name"] ?? key;
             if (string.IsNullOrWhiteSpace(key) || key.Length > 100 || string.IsNullOrWhiteSpace(guild))
                 throw new InvalidOperationException("Invalid project configuration.");
-            string? jiraProjectKey = project["JiraProjectKey"]?.Trim().ToUpperInvariant();
-            if (jiraProjectKey is not null && !System.Text.RegularExpressions.Regex.IsMatch(jiraProjectKey, "^[A-Z][A-Z0-9_]{0,99}$"))
+            string? jiraProjectKey = NormalizeJiraProjectKey(project["JiraProjectKey"]);
+            if (project["JiraProjectKey"] is not null && jiraProjectKey is null)
                 throw new InvalidOperationException("Invalid JiraProjectKey: use the Jira project key, such as SWARM.");
             await using var connection = database.CreateConnection();
             await connection.OpenAsync();

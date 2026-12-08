@@ -59,8 +59,8 @@ static class WorkspaceChecks
             "Schema upgrade preserves existing sessions");
         Check(await Scalar("SELECT COUNT(*) FROM WorkRequest WHERE ID='legacy-request';") == 1,
             "Schema upgrade preserves existing request history");
-        Check(await Scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';") == 20,
-            "All nineteen diagram tables and MachineCredential exist");
+        Check(await Scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';") == 17,
+            "All sixteen diagram tables and MachineCredential exist");
         var doc = (await Call("document", "create", new(sessionId, Title: "Design", Markdown: "First revision"))).GetProperty("item");
         long documentId = doc.GetProperty("id").GetInt64();
         await Call("document", "update", new(sessionId, Id: documentId, Markdown: "Second revision", ExpectedVersion: 1));

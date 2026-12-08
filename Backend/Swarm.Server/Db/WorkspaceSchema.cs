@@ -3,15 +3,17 @@ using Microsoft.Data.Sqlite;
 namespace Swarm.Server.Db;
 
 /// <summary>
-/// Additive schema for project work. Discord references stay null until publishing is implemented.
-/// Initiative, WorkItem, WorkItemLink and WorkItemEvent are legacy: the tracker moved to Jira and
-/// nothing writes them any more; they are dropped in a later migration.
+/// Additive schema for project work. Initiatives and work items live in Jira; the old Initiative,
+/// WorkItem, WorkItemLink and WorkItemEvent tables (and the WorkItemOverview view) are dropped by
+/// <see cref="DatabaseMigration.DropLegacyTrackerAsync"/>. IssueThread links a Jira issue to its one
+/// Discord thread (a #jira forum post or a thread linked with /track) and the embed that mirrors it.
 /// </summary>
 public static class WorkspaceSchema
 {
     public static async Task InitializeAsync(SqliteConnection connection)
     {
         using var transaction = connection.BeginTransaction();
+        await DatabaseMigration.DropLegacyTrackerAsync(connection, transaction);
         await DatabaseQueries.ExecuteAsync(connection, transaction, Sql, default);
         await AddColumn("Server", "Name", "TEXT NOT NULL DEFAULT ''");
         await AddColumn("Session", "WorkspaceProjectID", "INTEGER REFERENCES Project(ID)");
@@ -50,30 +52,6 @@ public static class WorkspaceSchema
             ID INTEGER PRIMARY KEY, ChannelID INTEGER NOT NULL REFERENCES Channel(ID),
             DiscordThreadID TEXT UNIQUE, Title TEXT NOT NULL, CreatedAt TEXT NOT NULL, DeletedAt TEXT
         );
-        CREATE TABLE IF NOT EXISTS Initiative (
-            ID INTEGER PRIMARY KEY, ProjectID INTEGER NOT NULL REFERENCES Project(ID),
-            ThreadID INTEGER UNIQUE REFERENCES Thread(ID), Title TEXT NOT NULL, BriefMarkdown TEXT NOT NULL,
-            CreatedAt TEXT NOT NULL, UpdatedAt TEXT NOT NULL, DeletedAt TEXT,
-            Version INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS WorkItem (
-            ID INTEGER PRIMARY KEY, ProjectID INTEGER NOT NULL REFERENCES Project(ID),
-            InitiativeID INTEGER REFERENCES Initiative(ID), ThreadID INTEGER UNIQUE REFERENCES Thread(ID),
-            OwnerMemberID INTEGER REFERENCES Member(ID), Type TEXT NOT NULL CHECK(Type IN ('issue','feature')),
-            Status TEXT NOT NULL CHECK(Status IN ('open','in-progress','verification','closed')),
-            Title TEXT NOT NULL, BriefMarkdown TEXT NOT NULL, Priority INTEGER NOT NULL DEFAULT 0,
-            CreatedAt TEXT NOT NULL, UpdatedAt TEXT NOT NULL, DeletedAt TEXT, Version INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE TABLE IF NOT EXISTS WorkItemLink (
-            FromItemID INTEGER NOT NULL REFERENCES WorkItem(ID), ToItemID INTEGER NOT NULL REFERENCES WorkItem(ID),
-            Kind TEXT NOT NULL, PRIMARY KEY(FromItemID, ToItemID, Kind), CHECK(FromItemID <> ToItemID)
-        );
-        CREATE TABLE IF NOT EXISTS WorkItemEvent (
-            ID INTEGER PRIMARY KEY, WorkItemID INTEGER NOT NULL REFERENCES WorkItem(ID),
-            ActorMemberID INTEGER NOT NULL REFERENCES Member(ID), ActorSessionID TEXT REFERENCES Session(ID),
-            Kind TEXT NOT NULL, OldStatus TEXT, NewStatus TEXT, Summary TEXT NOT NULL,
-            ApprovalMemberID INTEGER REFERENCES Member(ID), ApprovalReference TEXT, CreatedAt TEXT NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS Document (
             ID INTEGER PRIMARY KEY, ProjectID INTEGER NOT NULL REFERENCES Project(ID),
             ThreadID INTEGER UNIQUE REFERENCES Thread(ID), Title TEXT NOT NULL, CreatedAt TEXT NOT NULL,
@@ -97,11 +75,12 @@ public static class WorkspaceSchema
             Text TEXT NOT NULL, State TEXT NOT NULL, AnsweredByMemberID INTEGER REFERENCES Member(ID),
             AnswerReference TEXT, CreatedAt TEXT NOT NULL, AnsweredAt TEXT
         );
-        CREATE INDEX IF NOT EXISTS IX_WorkItem_Project ON WorkItem(ProjectID, DeletedAt, Status, ID);
-        CREATE INDEX IF NOT EXISTS IX_Initiative_Project ON Initiative(ProjectID, DeletedAt, ID);
+        CREATE TABLE IF NOT EXISTS IssueThread (
+            ProjectID INTEGER NOT NULL REFERENCES Project(ID), JiraIssueKey TEXT NOT NULL, JiraIssueID TEXT,
+            ThreadID INTEGER NOT NULL UNIQUE REFERENCES Thread(ID), EmbedMessageID TEXT,
+            CreatedAt TEXT NOT NULL, DeletedInJiraAt TEXT, PRIMARY KEY(ProjectID, JiraIssueKey)
+        );
         CREATE INDEX IF NOT EXISTS IX_Document_Project ON Document(ProjectID, DeletedAt, ID);
-        CREATE VIEW IF NOT EXISTS WorkItemOverview AS
-        SELECT w.*, i.Title AS InitiativeTitle FROM WorkItem w
-        LEFT JOIN Initiative i ON i.ID=w.InitiativeID AND i.DeletedAt IS NULL;
+        CREATE INDEX IF NOT EXISTS IX_IssueThread_JiraIssue ON IssueThread(JiraIssueID);
         """;
 }

@@ -8,6 +8,7 @@ using Swarm.Server.Connections;
 using Swarm.Server.Db;
 using Swarm.Server.Workspace;
 using Swarm.Server.Jira;
+using Swarm.Server.Issues;
 using Swarm.Server.Db.Repositories;
 using Swarm.Server.Diagnostics;
 using DiscordBot.Commands;
@@ -43,6 +44,13 @@ public static class SwarmServiceExtensions
             // The tracker is a singleton; pooled-connection rotation replaces handler rotation.
             .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
         services.AddSingleton<IIssueTracker, JiraTracker>();
+
+        // One Discord thread per Jira issue (#jira forum posts), refreshed by tool writes and Jira webhooks.
+        services.AddSingleton<IIssueThreadDiscord, IssueThreadDiscordClient>();
+        services.AddSingleton<IssueThreadService>();
+        services.AddSingleton(JiraWebhookOptions.From(configuration));
+        services.AddSingleton<JiraWebhookQueue>();
+        services.AddHostedService<JiraWebhookWorker>();
         services.AddSingleton<WorkspaceService>();
 
         // Povezave in agenti.
