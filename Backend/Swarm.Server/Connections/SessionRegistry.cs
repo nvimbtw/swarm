@@ -78,6 +78,12 @@ public sealed class SessionRegistry(SessionRepository data)
         lock (_gate) return _sessions.Values.Where(x => CanUse(x, userId)).ToArray();
     }
 
+    /// <summary>Whether any connector currently registers this session, regardless of who may use it.</summary>
+    public bool IsRegistered(Guid sessionId)
+    {
+        lock (_gate) return _sessions.ContainsKey(sessionId);
+    }
+
     public RegisteredSession[] List(string ownerId)
     {
         lock (_gate) return _sessions.Values.Where(x => x.Identity.OwnerId == ownerId).ToArray();

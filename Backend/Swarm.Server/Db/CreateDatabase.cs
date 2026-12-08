@@ -22,6 +22,8 @@ public class CreateDatabase(DatabaseService database)
 
         await ExecuteAsync(connection, Swarm.Server.Classi.Harness.CreateTableSql());
         await ExecuteAsync(connection, Swarm.Server.Classi.Session.CreateTableSql());
+        await ExecuteAsync(connection, Swarm.Server.Classi.WorkerDefault.CreateTableSql());
+        await ExecuteAsync(connection, Swarm.Server.Classi.WorkerDefault.CreateIndexSql());
 
         await ExecuteAsync(connection, Swarm.Server.Classi.WorkRequest.CreateTableSql());
         await ExecuteAsync(connection, Swarm.Server.Classi.RequestEvent.CreateTableSql());

@@ -82,7 +82,7 @@ public sealed class OwnedSessionAutocomplete(SessionRegistry registry) : IAutoco
         new(SessionAutocompleteChoices.FromSessions(registry.List(context.User.Id.ToString()), option.Value));
 }
 
-public abstract class AgentOptionsAutocomplete(AgentRouter agents) : IAutocompleteProvider<AutocompleteInteractionContext>
+public abstract class AgentOptionsAutocomplete(AgentRouter agents, WorkerDefaults defaults) : IAutocompleteProvider<AutocompleteInteractionContext>
 {
     protected abstract IEnumerable<string> Options(JsonElement data,
         IReadOnlyList<ApplicationCommandInteractionDataOption> options);
@@ -92,7 +92,11 @@ public abstract class AgentOptionsAutocomplete(AgentRouter agents) : IAutocomple
     {
         var options = context.Interaction.Data.Options;
         var selected = options.FirstOrDefault(x => x.Name == "session")?.Value;
-        if (!Guid.TryParse(selected, out var sessionId)) return [];
+        Guid sessionId;
+        if (selected is not null) { if (!Guid.TryParse(selected, out sessionId)) return []; }
+        else if (await defaults.ResolveAsync(context.User.Id.ToString(), context.Channel.Id) is { Session: { } worker })
+            sessionId = worker.SessionId; // /work has no session option: its options describe the default worker.
+        else return [];
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -106,7 +110,7 @@ public abstract class AgentOptionsAutocomplete(AgentRouter agents) : IAutocomple
     }
 }
 
-public sealed class AgentModelAutocomplete(AgentRouter agents) : AgentOptionsAutocomplete(agents)
+public sealed class AgentModelAutocomplete(AgentRouter agents, WorkerDefaults defaults) : AgentOptionsAutocomplete(agents, defaults)
 {
     protected override IEnumerable<string> Options(JsonElement data,
         IReadOnlyList<ApplicationCommandInteractionDataOption> options) =>
@@ -115,7 +119,7 @@ public sealed class AgentModelAutocomplete(AgentRouter agents) : AgentOptionsAut
             : [];
 }
 
-public sealed class AgentReasoningAutocomplete(AgentRouter agents) : AgentOptionsAutocomplete(agents)
+public sealed class AgentReasoningAutocomplete(AgentRouter agents, WorkerDefaults defaults) : AgentOptionsAutocomplete(agents, defaults)
 {
     protected override IEnumerable<string> Options(JsonElement data,
         IReadOnlyList<ApplicationCommandInteractionDataOption> options)
@@ -129,7 +133,7 @@ public sealed class AgentReasoningAutocomplete(AgentRouter agents) : AgentOption
 }
 
 
-public sealed class AgentDeliveryAutocomplete(AgentRouter agents) : AgentOptionsAutocomplete(agents)
+public sealed class AgentDeliveryAutocomplete(AgentRouter agents, WorkerDefaults defaults) : AgentOptionsAutocomplete(agents, defaults)
 {
     protected override IEnumerable<string> Options(JsonElement data,
         IReadOnlyList<ApplicationCommandInteractionDataOption> options) =>
