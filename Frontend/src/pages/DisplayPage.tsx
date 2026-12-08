@@ -200,7 +200,13 @@ function StatusBar() {
         </span>
       </button>
       {showExit ? (
-        <Link to="/admin" className={buttonClass('quiet', touch)}>
+        <Link
+          to="/admin"
+          onClick={() => {
+            if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
+          }}
+          className={buttonClass('quiet', touch)}
+        >
           Exit display
         </Link>
       ) : null}
