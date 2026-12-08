@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .harness import HarnessError, prompt_text, validate_queue_options
-from .mcp_setup import server_command
+from .mcp_setup import T3_SERVER_NAME, server_command
 from .protocol import MAX_OUTPUT_CHARS
 
 MAX_CLI_BYTES = 1024 * 1024
@@ -134,11 +134,13 @@ class T3Adapter:
         if session.get("mcp", {}).get("ready"):
             return session["mcp"]
         command, *args = server_command(home, "t3")
-        return {"ready": False, "state": "verify_in_thread",
+        return {"ready": False, "state": "verify_in_thread", "server_name": T3_SERVER_NAME,
                 "server_config": {"command": command, "args": args},
-                "hint": "Add the Swarm stdio server in T3 Settings → MCP servers (or t3_mcp_server_update), "
-                        "then call swarm_status in this thread. If the tools or thread identity are missing, "
-                        "restart the provider session for this same T3 thread and verify again."}
+                "hint": f"Add the Swarm stdio server as '{T3_SERVER_NAME}' in T3 Settings → MCP servers "
+                        "(or t3_mcp_server_update). Not 'swarm': that name collides with the Codex config "
+                        "entry on Codex threads. Then call swarm_status in this thread. If the tools or "
+                        "thread identity are missing, restart the provider session for this same T3 thread "
+                        "and verify again."}
 
     async def close(self):
         for task in list(self.workers):

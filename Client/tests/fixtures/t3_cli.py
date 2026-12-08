@@ -11,8 +11,18 @@ verb = args[1]
 state = Path(__file__).with_name("t3_state.json")
 config = json.loads(state.read_text())
 if verb == "show":
+    with state.with_suffix(".shown").open("a") as log:
+        log.write(args[-1] + "\n")
+    related = config.get("threads", {})
+    if args[-1] in related:
+        # Other threads: {"parent": ..., "relationship": "subagent" | None}.
+        parent = related[args[-1]]
+        print(json.dumps({"thread": {"threadId": args[-1], "parentThreadId": parent["parent"],
+                                     "relationshipToParent": parent["relationship"]}}))
+        sys.exit(0)
     assert args[-1] == config["id"]
-    print(json.dumps({"thread": {"threadId": config["id"], "worktreePath": config["workspace"]}}))
+    print(json.dumps({"thread": {"threadId": config["id"], "worktreePath": config["workspace"],
+                                 "parentThreadId": None, "relationshipToParent": None}}))
 elif verb == "list":
     print(json.dumps([{"threadId": config["id"]}]))
 elif verb == "send":

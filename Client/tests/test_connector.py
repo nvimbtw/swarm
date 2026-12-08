@@ -438,6 +438,109 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("T3 final answer", event["output"])
         self.assertEqual(len(state.with_suffix(".sent").read_text().splitlines()), 3)
 
+    async def connect_t3(self, threads=None):
+        workspace = Path(self.temp.name)
+        thread_id = "thread:project:" + str(uuid.uuid4())
+        executable = workspace / "t3"
+        fixture = (Path(__file__).parent / "fixtures/t3_cli.py").read_text()
+        executable.write_text(f"#!{sys.executable}\n" + fixture)
+        executable.chmod(0o700)
+        state = workspace / "t3_state.json"
+        state.write_text(json.dumps({"id": thread_id, "workspace": str(workspace),
+                                     "threads": (threads or (lambda parent: {}))(thread_id)}))
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "swarm_client.cli", "--home", str(self.home),
+            "connect", "--backend", self.origin, "--project", "swarm", "--workspace", str(workspace),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.environment, "T3CODE_THREAD_ID": thread_id, "T3CODE_CLI_PATH": str(executable)})
+        output, error = await process.communicate()
+        self.assertFalse(error, error.decode())
+        attachment = json.loads(output)
+        self.assertEqual(attachment["session"]["registration"]["harness"], "t3")
+        return thread_id, attachment, state
+
+    async def mcp_tool(self, command, env, tool):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        environment = {key: value for key, value in self.environment.items() if key != "T3CODE_THREAD_ID"}
+        params = StdioServerParameters(command=command[0], args=command[1:], env={**environment, **env})
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                result = await client.call_tool(tool)
+                return result.isError, result.content[0].text
+
+    async def test_t3_subagent_threads_act_as_their_connected_parent(self):
+        await self.pair()
+        deep = ["deep-" + str(i) for i in range(5)]
+        thread_id, attachment, state = await self.connect_t3(lambda parent: {
+            "child": {"parent": parent, "relationship": "subagent"},
+            "grandchild": {"parent": "child", "relationship": "subagent"},
+            "handoff": {"parent": parent, "relationship": None},
+            **{name: {"parent": deep[i - 1] if i else parent, "relationship": "subagent"}
+               for i, name in enumerate(deep)},
+        })
+        self.assertEqual(attachment["mcp"]["server_name"], "swarm-t3")
+        session_id = attachment["session"]["registration"]["sessionId"]
+        config = attachment["mcp"]["server_config"]
+        command = [config["command"], *config["args"]]
+
+        for child in ("child", "grandchild"):
+            failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": child}, "swarm_status")
+            self.assertFalse(failed, text)
+            status = json.loads(text)
+            self.assertEqual(status["session"]["sessionId"], session_id)
+            self.assertEqual(status["via_subagent_thread"], child)
+        failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": "grandchild"}, "swarm_disconnect")
+        self.assertTrue(failed)
+        self.assertIn("disconnect_from_subagent_not_allowed", text)
+        # A subagent's status call must not mark the parent's own MCP as verified.
+        self.assertFalse((await self.call("status"))["backends"][0]["sessions"][0]["mcp"]["ready"])
+
+        # Only subagent links count, and the walk stops after four levels.
+        for unrelated in ("handoff", deep[-1], "unknown-thread"):
+            failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": unrelated}, "swarm_status")
+            self.assertTrue(failed)
+            self.assertIn("mcp_session_missing_or_ambiguous", text)
+        failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": deep[3]}, "swarm_status")
+        self.assertFalse(failed, text)
+
+        # Parent links are cached, but registration is checked live on every call.
+        shown = state.with_suffix(".shown").read_text().splitlines().count("child")
+        failed, _ = await self.mcp_tool(command, {"T3CODE_THREAD_ID": "child"}, "swarm_status")
+        self.assertFalse(failed)
+        self.assertEqual(state.with_suffix(".shown").read_text().splitlines().count("child"), shown)
+        self.assertEqual((await self.call("disconnect", session_id=session_id))["status"], "disconnected")
+        failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": "child"}, "swarm_status")
+        self.assertTrue(failed)
+        self.assertIn("mcp_session_missing_or_ambiguous", text)
+
+    async def test_t3_thread_identity_takes_precedence_in_every_automatic_mcp_mode(self):
+        from swarm_client.mcp_setup import server_command
+
+        await self.pair()
+        thread_id, attachment, _ = await self.connect_t3()
+        session_id = attachment["session"]["registration"]["sessionId"]
+        # A T3 thread switched to Codex reaches Swarm through the Codex config entry (--auto),
+        # which also sees a native Codex ID. The T3 thread ID wins.
+        codex = server_command(self.home, "codex")
+        failed, text = await self.mcp_tool(codex, {"T3CODE_THREAD_ID": thread_id,
+                                                   "CODEX_THREAD_ID": str(uuid.uuid4())}, "swarm_status")
+        self.assertFalse(failed, text)
+        self.assertEqual(json.loads(text)["session"]["sessionId"], session_id)
+        claude = server_command(self.home, "claude")
+        failed, text = await self.mcp_tool(claude, {"T3CODE_THREAD_ID": thread_id,
+                                                    "CLAUDE_CODE_SESSION_ID": str(uuid.uuid4())}, "swarm_status")
+        self.assertFalse(failed, text)
+        self.assertEqual(json.loads(text)["session"]["sessionId"], session_id)
+
+        # T3 can drop the ID for its own stdio servers on Codex: stay up and fail per call.
+        t3 = server_command(self.home, "t3")
+        failed, text = await self.mcp_tool(t3, {}, "swarm_status")
+        self.assertTrue(failed)
+        self.assertIn("t3_thread_identity_missing", text)
+
     async def test_claude_channel_round_trip_claims_one_exact_live_conversation(self):
         await self.pair()
         thread_id = str(uuid.uuid4())
