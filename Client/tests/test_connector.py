@@ -605,9 +605,12 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await mcp.initialize()
                 tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
                 react = "discord_react_to_message"
-                self.assertEqual(set(tools), {"swarm_status", "discord_get_channel", "discord_read_messages",
-                    "discord_send_message", "discord_list_emojis", react} | WORKSPACE_TOOLS)
+                self.assertEqual(set(tools), {"swarm_status", "swarm_disconnect", "discord_get_channel",
+                    "discord_read_messages", "discord_send_message", "discord_list_emojis", react}
+                    | WORKSPACE_TOOLS)
                 self.assertTrue(tools[react].annotations.idempotentHint)
+                self.assertTrue(tools["swarm_disconnect"].annotations.destructiveHint)
+                self.assertFalse(tools["swarm_disconnect"].annotations.readOnlyHint)
 
                 async def tool(name, **arguments):
                     result = await mcp.call_tool(name, arguments)
