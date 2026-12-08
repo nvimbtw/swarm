@@ -26,6 +26,11 @@ import { connectionStatus } from '../lib/connection-status'
 import { usePageMeta } from '../lib/document-meta'
 import { useDiagnostics } from '../lib/use-diagnostics'
 
+function enterDisplayFullscreen() {
+  const request = document.documentElement.requestFullscreen?.()
+  if (request) void request.catch(() => {})
+}
+
 export function AdminPage() {
   // The preview opens with the waiting request selected so the queue-to-workbench
   // relationship (and the steel marker) is visible in the default picture.
@@ -57,7 +62,7 @@ export function AdminPage() {
         ]}
         actions={
           <>
-            <Link to="/display" className={buttonClass('quiet')}>
+            <Link to="/display" onClick={enterDisplayFullscreen} className={buttonClass('quiet')}>
               Display mode
             </Link>
             <a
