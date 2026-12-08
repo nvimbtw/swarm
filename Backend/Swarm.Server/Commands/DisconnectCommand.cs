@@ -1,0 +1,41 @@
+using NetCord;
+using NetCord.Rest;
+using NetCord.Services.ApplicationCommands;
+using Swarm.Server.Connections;
+
+namespace DiscordBot.Commands;
+
+public sealed class DisconnectCommand(AgentRouter agents, SessionRegistry sessions) : ApplicationCommandModule<ApplicationCommandContext>
+{
+    [SlashCommand("swarm-disconnect", "Disconnect one of your connected coding sessions")]
+    public async Task Execute(
+        [SlashCommandParameter(Name = "session", Description = "Your connected harness session",
+            AutocompleteProviderType = typeof(OwnedSessionAutocomplete))] string session)
+    {
+        await RespondAsync(InteractionCallback.DeferredMessage(MessageFlags.Ephemeral));
+        string content;
+        if (!Guid.TryParse(session, out var sessionId))
+        {
+            content = "Choose one of your connected sessions.";
+        }
+        else
+        {
+            var removed = await sessions.RemoveOwnedAsync(Context.User.Id.ToString(), sessionId);
+            if (removed is null)
+            {
+                content = "Session was not found or belongs to another Discord user.";
+            }
+            else
+            {
+                await agents.NotifySessionDisconnectedAsync(removed.ConnectionId, removed.SessionId);
+                content = $"Disconnected `{removed.Name.Replace("`", "'")}` (`{removed.Harness}` on `{removed.Identity.MachineName.Replace("`", "'")}`).";
+            }
+        }
+
+        await ModifyResponseAsync(message =>
+        {
+            message.Content = content;
+            message.AllowedMentions = AllowedMentionsProperties.None;
+        });
+    }
+}

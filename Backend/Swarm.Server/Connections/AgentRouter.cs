@@ -40,6 +40,16 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
     public Task<JsonElement> DescribeAsync(string senderId, Guid sessionId, CancellationToken ct = default) =>
         ExchangeAsync(senderId, sessionId, "agent.describe", null, new(senderId, 0), ct);
 
+    public async Task NotifySessionDisconnectedAsync(Guid connectionId, Guid sessionId, CancellationToken ct = default)
+    {
+        if (!_connections.TryGetValue(connectionId, out var transport) || !transport.Authenticated()) return;
+        try
+        {
+            await transport.Send(new { version = 1, id = Guid.NewGuid(), type = "session.disconnected", payload = new { sessionId } }, ct);
+        }
+        catch { /* Best-effort notification: the session is already removed from registry and database. */ }
+    }
+
     public async Task<AgentReply> SubmitAsync(AgentDestination destination, AgentRequest request,
         CancellationToken ct = default)
     {
