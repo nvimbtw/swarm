@@ -13,9 +13,13 @@ function normalizeBase(path: string | undefined) {
 const base = normalizeBase(process.env.BASE_PATH)
 
 // Keep browser requests on the frontend origin; no backend CORS changes are needed.
+const apiTarget = process.env.SWARM_API_TARGET || 'http://127.0.0.1:5142'
+// Vite uses the first matching key: the backend routes pairing under /api itself,
+// while /diagnostics has no prefix, so only the rest drops /api.
 const apiProxy = {
+  '/api/pairing': { target: apiTarget, changeOrigin: true },
   '/api': {
-    target: process.env.SWARM_API_TARGET || 'http://127.0.0.1:5142',
+    target: apiTarget,
     changeOrigin: true,
     rewrite: (path: string) => path.replace(/^\/api/, ''),
   },

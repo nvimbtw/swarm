@@ -88,6 +88,17 @@ class BackendLink:
             if message.type != aiohttp.WSMsgType.TEXT:
                 break
             result = json.loads(message.data)
+            if result.get("version") == 1 and result.get("type") == "session.disconnected":
+                session_id = result.get("payload", {}).get("sessionId")
+                if isinstance(session_id, str):
+                    async with self.lock:
+                        session = self.sessions.pop(session_id, None)
+                        if session and session["registration"]["harness"] == "claude" and "claude" in self.service.adapters:
+                            channel = self.service.adapters["claude"].channels.pop(session_id, None)
+                            if channel:
+                                from .claude import ClaudeAdapter
+                                await ClaudeAdapter.reset(channel)
+                continue
             if result.get("version") == 1 and result.get("type") in {"agent.submit", "agent.describe"}:
                 if len(self.incoming) >= 100:
                     await self.reply_agent(ws, result, {"status": "failed", "error": "connector_busy"})

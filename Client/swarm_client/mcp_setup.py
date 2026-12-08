@@ -9,7 +9,7 @@ from .codex_rpc import CodexError
 from .workspace_tools import WORKSPACE_TOOLS
 
 SERVER_NAME = "swarm"
-TOOLS = {"swarm_status", "discord_get_channel", "discord_read_messages", "discord_send_message",
+TOOLS = {"swarm_status", "swarm_disconnect", "discord_get_channel", "discord_read_messages", "discord_send_message",
          "discord_react_to_message", "discord_list_emojis"} | WORKSPACE_TOOLS
 
 

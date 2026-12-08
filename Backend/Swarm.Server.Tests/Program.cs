@@ -94,6 +94,7 @@ Console.WriteLine("Discovered Discord commands: " + string.Join(", ", commandNam
 Check(commandNames.Contains("ping"), "Ping command must be discoverable");
 Check(commandNames.Contains("swarm-pair"), "Pairing command must be discoverable");
 Check(commandNames.Contains("agent"), "Agent command must be discoverable");
+Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -153,6 +154,9 @@ await registry.RegisterAsync(connectionA, identity, controlled with { Mode = "sw
 Check(registry.Available("stranger").Length == 1, "Swarm allows other Discord users");
 await registry.RegisterAsync(connectionA, identity, controlled with { Control = false });
 Check(registry.Available("owner").Length == 0, "Metadata-only registrations are not controllable");
+Check(await registry.RemoveOwnedAsync("stranger", controlled.SessionId) is null, "Another Discord user cannot disconnect an owned session");
+Check((await registry.RemoveOwnedAsync("owner", controlled.SessionId))?.SessionId == controlled.SessionId, "Owner can disconnect their own session");
+Check(registry.FindAvailable("owner", controlled.SessionId) is null, "Disconnected session is removed from availability");
 
 // Correlation binds replies to both the selected session and its authenticated transport.
 var sink = new TestAgentSink();

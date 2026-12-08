@@ -7,18 +7,30 @@ using Swarm.Server.Connections;
 
 namespace DiscordBot.Commands;
 
+public static class SessionAutocompleteChoices
+{
+    public static IEnumerable<ApplicationCommandOptionChoiceProperties> FromSessions(
+        IEnumerable<RegisteredSession> sessions, string? query) =>
+        sessions
+            .Select(s => new { Session = s, Label = $"{s.Name} · {s.Harness} · {s.Identity.MachineName} · {s.ProjectId}" })
+            .Where(s => s.Label.Contains(query ?? "", StringComparison.OrdinalIgnoreCase))
+            .Take(25)
+            .Select(s => new ApplicationCommandOptionChoiceProperties(
+                s.Label[..Math.Min(100, s.Label.Length)], s.Session.SessionId.ToString()));
+}
+
 public sealed class AgentSessionAutocomplete(SessionRegistry registry) : IAutocompleteProvider<AutocompleteInteractionContext>
 {
     public ValueTask<IEnumerable<ApplicationCommandOptionChoiceProperties>?> GetChoicesAsync(
-        ApplicationCommandInteractionDataOption option, AutocompleteInteractionContext context)
-    {
-        var choices = registry.Available(context.User.Id.ToString())
-            .Select(s => new { Session = s, Label = $"{s.Name} · {s.Harness} · {s.Identity.MachineName} · {s.ProjectId}" })
-            .Where(s => s.Label.Contains(option.Value ?? "", StringComparison.OrdinalIgnoreCase))
-            .Take(25).Select(s => new ApplicationCommandOptionChoiceProperties(
-                s.Label[..Math.Min(100, s.Label.Length)], s.Session.SessionId.ToString()));
-        return new(choices);
-    }
+        ApplicationCommandInteractionDataOption option, AutocompleteInteractionContext context) =>
+        new(SessionAutocompleteChoices.FromSessions(registry.Available(context.User.Id.ToString()), option.Value));
+}
+
+public sealed class OwnedSessionAutocomplete(SessionRegistry registry) : IAutocompleteProvider<AutocompleteInteractionContext>
+{
+    public ValueTask<IEnumerable<ApplicationCommandOptionChoiceProperties>?> GetChoicesAsync(
+        ApplicationCommandInteractionDataOption option, AutocompleteInteractionContext context) =>
+        new(SessionAutocompleteChoices.FromSessions(registry.List(context.User.Id.ToString()), option.Value));
 }
 
 public abstract class AgentOptionsAutocomplete(AgentRouter agents) : IAutocompleteProvider<AutocompleteInteractionContext>

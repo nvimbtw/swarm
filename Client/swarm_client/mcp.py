@@ -1,4 +1,5 @@
 """Stdio tools forwarding through the existing local service and backend WebSocket."""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -68,6 +69,8 @@ def create_server(home, backend, *, session_id=None, harness_session_id=None, wo
             selected = {"auto": True, "harness_session_id": thread_id}
         if kind == "status":
             operation = "mcp-status"
+        elif kind == "disconnect":
+            operation = "disconnect"
         elif kind.startswith("workspace."):
             operation = "workspace"
         else:
@@ -82,6 +85,8 @@ def create_server(home, backend, *, session_id=None, harness_session_id=None, wo
             if kind.startswith("workspace.") and kind.rsplit(".", 1)[1] in {"create", "update", "delete"}:
                 code = "workspace_delivery_unknown_read_before_retry"
             raise ToolError(code) from None
+        if kind == "disconnect" and result.get("status") == "disconnected":
+            return result
         if result.get("status") != "ok":
             raise ToolError(result.get("error", result.get("status", "chat_failed")))
         return result
@@ -93,6 +98,16 @@ def create_server(home, backend, *, session_id=None, harness_session_id=None, wo
         if channel:
             channel.start_polling(ctx.request_context.session)
         return status
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                           idempotentHint=True, openWorldHint=False))
+    async def swarm_disconnect(ctx: Context) -> dict:
+        """Disconnect only this calling agent session from Swarm and remove its Discord /agent registration."""
+        result = await call("disconnect", ctx)
+        if channel and channel.task:
+            channel.task.cancel()
+            await asyncio.gather(channel.task, return_exceptions=True)
+        return result
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
     async def discord_get_channel(channel_id: DiscordId, ctx: Context) -> dict:
