@@ -14,13 +14,14 @@ public sealed class DisconnectCommand(AgentRouter agents, SessionRegistry sessio
     {
         await RespondAsync(InteractionCallback.DeferredMessage(MessageFlags.Ephemeral));
         string content;
-        if (!Guid.TryParse(session, out var sessionId))
+        var owned = SessionAutocompleteChoices.Resolve(sessions.List(Context.User.Id.ToString()), session);
+        if (owned is null && !Guid.TryParse(session, out _))
         {
             content = "Choose one of your connected sessions.";
         }
         else
         {
-            var removed = await sessions.RemoveOwnedAsync(Context.User.Id.ToString(), sessionId);
+            var removed = owned is null ? null : await sessions.RemoveOwnedAsync(Context.User.Id.ToString(), owned.SessionId);
             if (removed is null)
             {
                 content = "Session was not found or belongs to another Discord user.";

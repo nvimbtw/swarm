@@ -6,5 +6,7 @@ public sealed record SessionRegistration(
     string ProjectId,
     string Harness,
     string Mode,
-    bool Control = false
+    bool Control = false,
+    // Display only (picker labels); the harness reports it, Discord never selects by it.
+    string? Model = null
 );

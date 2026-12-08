@@ -24,11 +24,22 @@ public sealed class AgentCommand(AgentRouter agents, SessionRegistry sessions) :
     {
         await RespondAsync(InteractionCallback.DeferredMessage());
         string content;
+        var selected = SessionAutocompleteChoices.Resolve(sessions.Available(Context.User.Id.ToString()), session);
+        if (selected is null)
+        {
+            // Nothing was sent, so this is not a delivery failure.
+            await ModifyResponseAsync(message =>
+            {
+                message.Content = Guid.TryParse(session, out _)
+                    ? "Not sent: that session is no longer connected or you may not use it. Pick one from the list."
+                    : "Not sent: choose a connected session from the list (`choose_a_connected_session`).";
+                message.AllowedMentions = AllowedMentionsProperties.None;
+            });
+            return;
+        }
+        var sessionId = selected.SessionId;
         try
         {
-            if (!Guid.TryParse(session, out var sessionId)) throw new AgentRequestException("choose_a_connected_session");
-            var selected = sessions.FindAvailable(Context.User.Id.ToString(), sessionId)
-                ?? throw new AgentRequestException("session_unavailable_or_not_allowed");
             // Create a visible receipt before delivery: even an instant completion
             // can reply to the exact prompt, and everyone in the conversation has context.
             var receipt = await ModifyResponseAsync(message =>
