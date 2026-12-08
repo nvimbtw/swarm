@@ -9,5 +9,6 @@ public sealed record RegisteredSession(
     string Harness,
     string Mode,
     DateTimeOffset ConnectedAt,
-    bool Control = false
+    bool Control = false,
+    string? Model = null
 );
