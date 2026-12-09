@@ -20,6 +20,15 @@ JIRA_API_TOKEN=...   # https://id.atlassian.com/manage-profile/security/api-toke
 
 Then map each Swarm project to its Jira project key, either with `/setup-project jira-project:SWARM` in Discord or with `JiraProjectKey` in the project configuration (see below). The key is stored in `Project.JiraProjectKey`; projects without one return `jira_project_not_configured`. Like `RepositoryUrl`, omitting the setting later keeps the stored key.
 
+## Dashboard work API
+
+The dashboard reads issue summaries through the backend, which uses the server-side Jira credentials above:
+
+- `GET /api/dashboard/projects` lists Swarm projects that have a Jira project mapping.
+- `GET /api/dashboard/work/{swarm-project-key}?limit=50&pageToken=...` returns a page of Jira issues and the next Jira page token. `limit` is 1–100.
+
+These routes are read-only and do not return Jira credentials or issue descriptions. The dashboard has no login today, so anyone who can reach the backend can read issue summaries from its mapped Jira projects. The Vite development proxy forwards `/api/dashboard` without stripping the `/api` prefix.
+
 ### Jira webhook (after the backend is reachable from the internet)
 
 Changes made directly in Jira reach Discord through a webhook. Nothing in Swarm registers it; a Jira administrator does, once the backend runs behind its tunnel:
