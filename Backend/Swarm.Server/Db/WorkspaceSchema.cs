@@ -22,6 +22,7 @@ public static class WorkspaceSchema
         await AddColumn("WorkRequest", "CreatedAt", "TEXT NOT NULL DEFAULT ''");
         // Each Swarm project maps to one Jira project on the configured site (initiatives/work items).
         await AddColumn("Project", "JiraProjectKey", "TEXT");
+        await AddColumn("DocumentRevision", "PublishClaimedAt", "TEXT");
         transaction.Commit();
 
         async Task AddColumn(string table, string column, string definition)

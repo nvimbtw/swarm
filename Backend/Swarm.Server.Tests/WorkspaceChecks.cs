@@ -24,6 +24,27 @@ static class WorkspaceChecks
             ["Workspace:Projects:1:MemberDiscordIds:0"] = "other"
         }).Build();
         await new ProjectProvisioning(database).ApplyAsync(configuration);
+        bool foreignProjectKeyRejected = false;
+        try
+        {
+            await new ProjectProvisioning(database).ApplyAsync(new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["Workspace:Projects:0:Key"] = "alpha",
+                    ["Workspace:Projects:0:GuildId"] = "3",
+                    ["Workspace:Projects:0:Name"] = "Hijacked",
+                    ["Workspace:Projects:0:DiscordCategoryId"] = "999",
+                    ["Workspace:Projects:0:Channels:0:DiscordChannelId"] = "998"
+                }).Build());
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("different server", StringComparison.Ordinal))
+        {
+            foreignProjectKeyRejected = true;
+        }
+        Check(foreignProjectKeyRejected, "Provisioning rejects a project key already owned by another server");
+        Check(await Scalar("SELECT COUNT(*) FROM Project WHERE Key='alpha' AND Name='alpha' AND DiscordCategoryID IS NULL;") == 1 &&
+            await Scalar("SELECT COUNT(*) FROM Channel WHERE DiscordChannelID='998';") == 0,
+            "Rejected cross-server provisioning leaves the existing project and channels untouched");
         var registry = new SessionRegistry(new SessionRepository(database));
         var connectionId = Guid.NewGuid();
         var sessionId = Guid.NewGuid();
@@ -61,6 +82,8 @@ static class WorkspaceChecks
             "Schema upgrade preserves existing request history");
         Check(await Scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';") == 18,
             "All seventeen diagram tables and MachineCredential exist");
+        Check(await Scalar("SELECT COUNT(*) FROM pragma_table_info('DocumentRevision') WHERE name='PublishClaimedAt';") == 1,
+            "Existing databases receive the document publishing claim column");
         var doc = (await Call("document", "create", new(sessionId, Title: "Design", Markdown: "First revision"))).GetProperty("item");
         long documentId = doc.GetProperty("id").GetInt64();
         await Call("document", "update", new(sessionId, Id: documentId, Markdown: "Second revision", ExpectedVersion: 1));
@@ -69,6 +92,37 @@ static class WorkspaceChecks
             "Document reads return the current immutable revision");
         Check(await Scalar($"SELECT COUNT(*) FROM DocumentRevision WHERE DocumentID={documentId} AND PublishState='pending';") == 2,
             "Both revisions are retained for future Discord publishing");
+        await using var claimConnectionOne = database.CreateConnection();
+        await using var claimConnectionTwo = database.CreateConnection();
+        await claimConnectionOne.OpenAsync();
+        await claimConnectionTwo.OpenAsync();
+        string claimTime = DateTimeOffset.UtcNow.ToString("O");
+        string staleBefore = DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O");
+        var claimResults = await Task.WhenAll(
+            WorkspaceDiscordPublisher.TryClaimRevisionAsync(claimConnectionOne, documentId, 2,
+                claimTime, staleBefore, default),
+            WorkspaceDiscordPublisher.TryClaimRevisionAsync(claimConnectionTwo, documentId, 2,
+                claimTime, staleBefore, default));
+        Check(claimResults.Count(claimed => claimed) == 1,
+            "Only one concurrent publisher can claim a pending document revision");
+        await WorkspaceDiscordPublisher.ReleaseRevisionClaimAsync(claimConnectionOne, documentId, 2,
+            claimTime, default);
+        Check(await Scalar($"SELECT COUNT(*) FROM DocumentRevision WHERE DocumentID={documentId} AND RevisionNo=2 AND PublishState='pending' AND PublishClaimedAt IS NULL;") == 1,
+            "A released document revision can be retried");
+        using (var staleClaim = claimConnectionOne.CreateCommand())
+        {
+            staleClaim.CommandText = """
+                UPDATE DocumentRevision SET PublishState='publishing', PublishClaimedAt=$claimed
+                WHERE DocumentID=$document AND RevisionNo=2;
+                """;
+            staleClaim.Parameters.AddWithValue("$claimed", DateTimeOffset.UtcNow.AddMinutes(-10).ToString("O"));
+            staleClaim.Parameters.AddWithValue("$document", documentId);
+            await staleClaim.ExecuteNonQueryAsync();
+        }
+        Check(await WorkspaceDiscordPublisher.TryClaimRevisionAsync(claimConnectionOne, documentId, 2,
+            claimTime, staleBefore, default), "Stale publisher claims can be recovered after a process interruption");
+        await WorkspaceDiscordPublisher.ReleaseRevisionClaimAsync(claimConnectionOne, documentId, 2,
+            claimTime, default);
         await Reject("version_conflict_read_again", () => Call("document", "update", new(sessionId, Id: documentId, Markdown: "stale", ExpectedVersion: 1)));
         Check(await Scalar("SELECT COUNT(*) FROM DocumentRevision;") == 2, "Failed edits do not insert a revision");
 

@@ -139,13 +139,13 @@ static class IssueThreadChecks
         using var fixture = new TestDatabase();
         await new CreateDatabase(fixture.Database).InitializeAsync();
         await Execute(fixture.Database, "INSERT INTO Server (DiscordGuildID, Name) VALUES ('1', 'Guild');");
-        async Task Upsert(string category, string? jira)
+        async Task Upsert(string category, string? jira, long serverId = 1)
         {
             await using var connection = fixture.Database.CreateConnection();
             await connection.OpenAsync();
             using var command = connection.CreateCommand();
             command.CommandText = SetupProject.UpsertProjectSql;
-            foreach (var (name, value) in new (string, object?)[] { ("$guild", "1"), ("$key", "swarm"), ("$name", "Swarm"),
+            foreach (var (name, value) in new (string, object?)[] { ("$server", serverId), ("$key", "swarm"), ("$name", "Swarm"),
                 ("$category", category), ("$repository", null), ("$jira", jira) })
                 command.Parameters.AddWithValue(name, value ?? DBNull.Value);
             await command.ExecuteNonQueryAsync();
@@ -157,6 +157,10 @@ static class IssueThreadChecks
         await Upsert("502", "OTHER");
         Check(await Scalar(fixture.Database, "SELECT COUNT(*) FROM Project WHERE JiraProjectKey='OTHER';") == 1,
             "/setup-project jira-project replaces the key when given");
+        await Execute(fixture.Database, "INSERT INTO Server (DiscordGuildID, Name) VALUES ('2', 'Other Guild');");
+        await Upsert("503", "WRONG", 2);
+        Check(await Scalar(fixture.Database, "SELECT COUNT(*) FROM Project WHERE Key='swarm' AND JiraProjectKey='OTHER' AND DiscordCategoryID='502';") == 1,
+            "/setup-project cannot overwrite a project belonging to another server");
     }
 
     private static void WebhookSignature()

@@ -22,7 +22,14 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
             return;
         }
 
-        await RespondAsync(InteractionCallback.DeferredMessage());
+        await RespondAsync(InteractionCallback.DeferredMessage(MessageFlags.Ephemeral));
+        if (!await ProjectCommandAuthorization.IsAuthorizedAsync(rest, Context.Guild.Id,
+            Context.Guild.OwnerId, Context.User.Id, default))
+        {
+            await ModifyResponseAsync(message =>
+                message.Content = "You need Manage Channels permission or the Owner/Admin role to clean a project.");
+            return;
+        }
 
         await using var connection = database.CreateConnection();
         await connection.OpenAsync();
@@ -58,26 +65,33 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
             return;
         }
 
-        var channelIds = new List<ulong>();
+        var channelRows = new Dictionary<ulong, long?>();
         using (var channels = connection.CreateCommand())
         {
             channels.CommandText = """
-                SELECT DiscordChannelID FROM Channel
+                SELECT ID, DiscordChannelID FROM Channel
                 WHERE ProjectID=$project AND DiscordChannelID IS NOT NULL;
                 """;
             channels.Parameters.AddWithValue("$project", projectId);
             await using var reader = await channels.ExecuteReaderAsync();
             while (await reader.ReadAsync())
             {
-                if (!ulong.TryParse((string)reader[0], out var channelId))
+                if (!ulong.TryParse((string)reader[1], out var channelId))
                     throw new InvalidOperationException("A saved Discord channel ID is invalid.");
-                channelIds.Add(channelId);
+                channelRows[channelId] = reader.GetInt64(0);
             }
+        }
+
+        foreach (var channel in Context.Guild.Channels.Values)
+        {
+            if (GetParentId(channel) == categoryId)
+                channelRows.TryAdd(channel.Id, null);
         }
 
         int deletedChannels = 0;
         int skippedChannels = 0;
-        foreach (var channelId in channelIds)
+        var deletedChannelRows = new List<long>();
+        foreach (var (channelId, rowId) in channelRows)
         {
             Channel channel;
             try
@@ -86,60 +100,84 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
             }
             catch (RestException error) when ((int)error.StatusCode == 404)
             {
+                if (rowId is long missingRowId)
+                    deletedChannelRows.Add(missingRowId);
                 continue;
             }
 
-            // The #jira forum is not a text channel; deleting it deletes its issue posts too.
-            ulong? parentId = channel switch
-            {
-                TextGuildChannel text => text.ParentId,
-                ForumGuildChannel forum => forum.ParentId,
-                _ => null
-            };
-            if (parentId != categoryId)
+            if (channel is not IGuildChannel guildChannel || guildChannel.GuildId != Context.Guild.Id ||
+                GetParentId(guildChannel) != categoryId || channel is GuildThread or CategoryGuildChannel)
             {
                 skippedChannels++;
                 continue;
             }
 
             await rest.DeleteChannelAsync(channelId);
+            if (rowId is long deletedRowId)
+                deletedChannelRows.Add(deletedRowId);
             deletedChannels++;
         }
 
-        bool deletedCategory = false;
+        bool categoryDeleted = false;
         try
         {
-            if (await rest.GetChannelAsync(categoryId) is CategoryGuildChannel category)
-            {
-                await category.DeleteAsync(null, default);
-                deletedCategory = true;
-            }
+            var channel = await rest.GetChannelAsync(categoryId);
+            if (channel is not CategoryGuildChannel category || category.GuildId != Context.Guild.Id)
+                throw new InvalidOperationException("The saved project category does not belong to this server.");
+
+            await category.DeleteAsync(null, default);
+            categoryDeleted = true;
         }
         catch (RestException error) when ((int)error.StatusCode == 404)
         {
+            categoryDeleted = true;
         }
 
         using (var transaction = connection.BeginTransaction())
-        using (var cleanup = connection.CreateCommand())
         {
-            cleanup.Transaction = transaction;
-            cleanup.CommandText = """
-                DELETE FROM IssueThread WHERE ProjectID=$project;
-                UPDATE Document SET ThreadID=NULL WHERE ProjectID=$project;
-                UPDATE Thread SET DeletedAt=COALESCE(DeletedAt, $now)
-                WHERE ChannelID IN (SELECT ID FROM Channel WHERE ProjectID=$project);
-                UPDATE Channel SET DiscordChannelID=NULL WHERE ProjectID=$project;
-                UPDATE Project SET DiscordCategoryID=NULL WHERE ID=$project;
-                """;
-            cleanup.Parameters.AddWithValue("$project", projectId);
-            cleanup.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
-            await cleanup.ExecuteNonQueryAsync();
+            foreach (long channelRowId in deletedChannelRows)
+            {
+                using var cleanup = connection.CreateCommand();
+                cleanup.Transaction = transaction;
+                cleanup.CommandText = """
+                    DELETE FROM IssueThread
+                    WHERE ProjectID=$project AND ThreadID IN
+                        (SELECT ID FROM Thread WHERE ChannelID=$channel);
+                    UPDATE Document SET ThreadID=NULL
+                    WHERE ThreadID IN (SELECT ID FROM Thread WHERE ChannelID=$channel);
+                    UPDATE Thread SET DeletedAt=COALESCE(DeletedAt, $now) WHERE ChannelID=$channel;
+                    UPDATE Channel SET DiscordChannelID=NULL WHERE ID=$channel AND ProjectID=$project;
+                    """;
+                cleanup.Parameters.AddWithValue("$channel", channelRowId);
+                cleanup.Parameters.AddWithValue("$project", projectId);
+                cleanup.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+                await cleanup.ExecuteNonQueryAsync();
+            }
+
+            if (categoryDeleted)
+            {
+                using var cleanup = connection.CreateCommand();
+                cleanup.Transaction = transaction;
+                cleanup.CommandText = """
+                    DELETE FROM IssueThread WHERE ProjectID=$project;
+                    UPDATE Project SET DiscordCategoryID=NULL WHERE ID=$project;
+                    """;
+                cleanup.Parameters.AddWithValue("$project", projectId);
+                await cleanup.ExecuteNonQueryAsync();
+            }
             transaction.Commit();
         }
 
-        string categoryResult = deletedCategory ? "and its category" : "(category was already missing)";
+        string categoryResult = categoryDeleted ? "and its category" : "(category was already missing)";
         await ModifyResponseAsync(message =>
             message.Content = $"Deleted {deletedChannels} channel(s) {categoryResult} for `{ProjectKey}`. " +
-                $"Skipped {skippedChannels} channel(s) that were no longer under the project category.");
+                $"Skipped {skippedChannels} channel(s) that were not direct children of the project category.");
     }
+
+    private static ulong? GetParentId(IGuildChannel channel) => channel switch
+    {
+        TextGuildChannel text => text.ParentId,
+        ForumGuildChannel forum => forum.ParentId,
+        _ => null
+    };
 }
