@@ -23,6 +23,7 @@ if (args.Contains("--serve"))
     var workspaceConfiguration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
     {
         ["Workspace:Projects:0:Key"] = "swarm", ["Workspace:Projects:0:GuildId"] = "1",
+        ["Workspace:Projects:0:JiraProjectKey"] = FakeJira.Project,
         ["Workspace:Projects:0:MemberDiscordIds:0"] = "discord-test-owner",
         // Connector tests prompt the owner's Swarm sessions as fellow project members.
         ["Workspace:Projects:0:MemberDiscordIds:1"] = "other-user",
@@ -34,6 +35,9 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<SessionRepository>();
     builder.Services.AddSingleton<WorkRequestRepository>();
     builder.Services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
+    // Initiatives and work items go to an in-memory fake Jira, never a real site.
+    var fakeJira = new FakeJira();
+    builder.Services.AddSingleton<IIssueTracker>(new Swarm.Server.Jira.JiraTracker(hostDatabase.Database, fakeJira.Client()));
     builder.Services.AddSingleton<WorkspaceService>();
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddSingleton<PairingService>();
@@ -234,6 +238,7 @@ Check(reacted is ChatReacted { ChannelId: "456", MessageId: "5", Emoji: "👍" }
 Console.WriteLine("Pairing and session ownership checks passed.");
 await DiscordChatClientChecks.RunAsync();
 await WorkspaceChecks.RunAsync();
+await JiraChecks.RunAsync();
 await SessionLifecycleChecks.RunAsync();
 await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();

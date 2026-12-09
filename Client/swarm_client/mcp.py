@@ -49,7 +49,8 @@ def create_server(home, backend, *, session_id=None, harness_session_id=None, wo
         from .claude_mcp import ClaudeChannelMcp
         channel = ClaudeChannelMcp(home, binding)
     server = FastMCP("Swarm", log_level="WARNING", instructions=(
-        "Manage project initiatives (epics), child issues/features and versioned documents. "
+        "Manage the project's Jira initiatives (Epics) and issues by Jira key, and Swarm's versioned documents. "
+        "Close or resolve an issue only after the user agrees. "
         "Read Discord conversations and publish concise shared progress, questions, and results. "
         "Use discord_react_to_message to acknowledge a message as the shared bot. "
         "Use discord_list_emojis with a name query when a server-specific emoji is useful. "

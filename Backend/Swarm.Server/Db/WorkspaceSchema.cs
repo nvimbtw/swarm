@@ -2,7 +2,11 @@ using Microsoft.Data.Sqlite;
 
 namespace Swarm.Server.Db;
 
-/// <summary>Additive schema for project work. Discord references stay null until publishing is implemented.</summary>
+/// <summary>
+/// Additive schema for project work. Discord references stay null until publishing is implemented.
+/// Initiative, WorkItem, WorkItemLink and WorkItemEvent are legacy: the tracker moved to Jira and
+/// nothing writes them any more; they are dropped in a later migration.
+/// </summary>
 public static class WorkspaceSchema
 {
     public static async Task InitializeAsync(SqliteConnection connection)
@@ -14,6 +18,8 @@ public static class WorkspaceSchema
         await AddColumn("Session", "OwnerMemberID", "INTEGER REFERENCES Member(ID)");
         await AddColumn("WorkRequest", "RequesterMemberID", "INTEGER REFERENCES Member(ID)");
         await AddColumn("WorkRequest", "CreatedAt", "TEXT NOT NULL DEFAULT ''");
+        // Each Swarm project maps to one Jira project on the configured site (initiatives/work items).
+        await AddColumn("Project", "JiraProjectKey", "TEXT");
         transaction.Commit();
 
         async Task AddColumn(string table, string column, string definition)
@@ -33,7 +39,8 @@ public static class WorkspaceSchema
     public const string Sql = """
         CREATE TABLE IF NOT EXISTS Project (
             ID INTEGER PRIMARY KEY, ServerID INTEGER NOT NULL REFERENCES Server(ID),
-            Key TEXT NOT NULL UNIQUE, DiscordCategoryID TEXT UNIQUE, Name TEXT NOT NULL, RepositoryURL TEXT
+            Key TEXT NOT NULL UNIQUE, DiscordCategoryID TEXT UNIQUE, Name TEXT NOT NULL, RepositoryURL TEXT,
+            JiraProjectKey TEXT
         );
         CREATE TABLE IF NOT EXISTS Channel (
             ID INTEGER PRIMARY KEY, ProjectID INTEGER NOT NULL REFERENCES Project(ID),

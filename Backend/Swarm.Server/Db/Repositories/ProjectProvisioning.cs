@@ -12,6 +12,9 @@ public sealed class ProjectProvisioning(DatabaseService database)
             string name = project["Name"] ?? key;
             if (string.IsNullOrWhiteSpace(key) || key.Length > 100 || string.IsNullOrWhiteSpace(guild))
                 throw new InvalidOperationException("Invalid project configuration.");
+            string? jiraProjectKey = project["JiraProjectKey"]?.Trim().ToUpperInvariant();
+            if (jiraProjectKey is not null && !System.Text.RegularExpressions.Regex.IsMatch(jiraProjectKey, "^[A-Z][A-Z0-9_]{0,99}$"))
+                throw new InvalidOperationException("Invalid JiraProjectKey: use the Jira project key, such as SWARM.");
             await using var connection = database.CreateConnection();
             await connection.OpenAsync();
             using var transaction = connection.BeginTransaction();
@@ -26,10 +29,11 @@ public sealed class ProjectProvisioning(DatabaseService database)
                 ("$server", serverId), ("$key", key), ("$name", name));
             await Execute("""
                 UPDATE Project SET Name=$name,
-                    RepositoryURL=COALESCE($repository, RepositoryURL)
+                    RepositoryURL=COALESCE($repository, RepositoryURL),
+                    JiraProjectKey=COALESCE($jira, JiraProjectKey)
                 WHERE Key=$key;
                 """, ("$name", name), ("$repository", project["RepositoryUrl"]),
-                ("$key", key));
+                ("$jira", jiraProjectKey), ("$key", key));
             if (project["DiscordCategoryId"] is { } categoryId)
             {
                 await Execute("UPDATE Project SET DiscordCategoryID=$category WHERE Key=$key;",

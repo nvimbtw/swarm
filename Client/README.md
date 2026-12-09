@@ -191,23 +191,23 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 
 Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by the harness can continue. Connector restarts discard local attachments and waiting requests but retain credentials; reconnecting a conversation afterwards restores the same session ID. The backend drops a connector that stops answering WebSocket pings within about a minute, so its sessions leave the pickers. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
 
-## Manage initiatives, issues/features and documents
+## Manage Jira issues and documents
 
-The same MCP connection exposes fifteen additional tools:
+The same MCP connection exposes thirteen workspace tools:
 
 | Resource | Tools |
 | --- | --- |
-| Initiatives (epics) | `initiative_create`, `initiative_get`, `initiative_update`, `initiative_delete`, `initiative_list` |
-| Issues and features | `work_item_create`, `work_item_get`, `work_item_update`, `work_item_delete`, `work_item_list` |
-| Documents | `document_create`, `document_get`, `document_update`, `document_delete`, `document_list` |
+| Initiatives (Jira Epics) | `initiative_create`, `initiative_get`, `initiative_update`, `initiative_list` |
+| Work items (other Jira issues) | `work_item_create`, `work_item_get`, `work_item_update`, `work_item_list` |
+| Documents (stored in Swarm) | `document_create`, `document_get`, `document_update`, `document_delete`, `document_list` |
 
-For example, create an initiative, then call `work_item_create(title="Implement search", type="feature", initiative_id=<returned ID>)`. List its open children with `work_item_list(initiative_id=<ID>, status="open")`, or only open features with `type="feature"`. Issues/features are peer child items, not parents of one another. Standalone work items are supported too.
+Initiatives and work items live in the Jira project mapped to the session's Swarm project and are addressed by Jira keys such as `SWARM-12`. For example, create an initiative, then call `work_item_create(summary="Implement search", type="Story", labels=["size:s"], initiative_key="SWARM-3")`. `type` is any issue type the Jira project offers (default `Task`); an invalid type returns the valid ones. List an epic's open children with `work_item_list(initiative_key="SWARM-3", open_only=True)`. Statuses are the Jira workflow's own (`status="In Review"`); an unreachable status returns the reachable ones. There are no delete tools for Jira issues: people delete them in Jira. Jira lists use `query` (Jira word search on summaries), `limit` (1–20) and `page_token` (pass the returned `nextPageToken`). Jira edits apply directly, without `expected_version`.
 
-All list tools accept `query` for literal title search, `limit` (1–20) and `after_id` (pass the returned `nextAfterId`). Results contain `items`, `total` and `nextAfterId`. They omit bodies; use the get tools for full briefs or document Markdown. Reads return `item`, including `version`. Updates/deletes require that number as `expected_version`. On a version conflict, reread before reconciling. Document updates append revisions; deletes preserve history. An initiative cannot be deleted while it has active children. Use `work_item_update` to move or unlink them (`clear_initiative=true`) first.
+Document lists accept `query` for literal title search, `limit` and `after_id` (pass the returned `nextAfterId`), and return `items`, `total` and `nextAfterId`. Document reads include `version`; updates and deletes require it as `expected_version`. On a version conflict, reread before reconciling. Document updates append revisions; deletes preserve history.
 
 These tools always use the attached session's project and paired owner. They cannot accept a project/session/author override. The backend operator must [provision the project key and active server members](../Backend/docs/workspace.md#provision-a-project-before-using-its-tools); a matching local label alone grants no access. This database membership check is separate from the existing live Discord channel permission checks.
 
-Workspace writes do not post to Discord. `workspace_delivery_unknown_read_before_retry` means a write may have committed before its response was lost: inspect the current list/item before considering another write. No mutation is retried automatically. Completed work goes to verification; close it only after the user agrees.
+Initiative and work-item writes do not post to Discord; document revisions are published to the project's docs channel when the backend's Discord integration is running. `workspace_delivery_unknown_read_before_retry` means a write may have committed before its response was lost: inspect the current list/item before considering another write. No mutation is retried automatically. Completed work goes to a review/verification status if the workflow has one; move an issue to a done status only after the user agrees.
 
 After updating the connector, restart the shared service when it will not disrupt active work and reattach sessions to verify their MCP inventory. No new pairing is required for an ordinary backend restart using the same database.
 

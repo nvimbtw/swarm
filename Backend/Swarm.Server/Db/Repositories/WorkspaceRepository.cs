@@ -1,9 +1,12 @@
-using Microsoft.Data.Sqlite;
 using Swarm.Server.Classi;
 using Swarm.Server.Workspace;
 
 namespace Swarm.Server.Db.Repositories;
 
+/// <summary>
+/// Versioned project documents. Initiatives and work items live in Jira (see JiraTracker); the old
+/// Initiative/WorkItem tables are no longer written.
+/// </summary>
 public sealed partial class WorkspaceRepository : IWorkspaceRepository
 {
     private readonly DatabaseService database;
@@ -19,13 +22,10 @@ public sealed partial class WorkspaceRepository : IWorkspaceRepository
         CancellationToken ct)
     {
         var parts = kind.Split('.');
-        if (parts.Length != 3 || parts[0] != "workspace" ||
-            parts[1] is not ("initiative" or "work_item" or "document") ||
-            parts[2] is not ("create" or "get" or "update" or "delete" or "list"))
+        if (parts is not ["workspace", "document", "create" or "get" or "update" or "delete" or "list"])
             throw new WorkspaceException("unknown_workspace_operation");
-        string entity = parts[1], action = parts[2];
-        string table = entity switch { "initiative" => "Initiative", "work_item" => "WorkItem", _ => "Document" };
-        Validate(entity, action, request);
+        string action = parts[2];
+        Validate(action, request);
 
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
@@ -52,48 +52,28 @@ public sealed partial class WorkspaceRepository : IWorkspaceRepository
         object result;
         long? writtenId = null;
         string? writtenTitle = null;
-        string? writtenStatus = null;
         if (action is "create" or "update" or "delete")
         {
-            var write = await WriteAsync(connection, transaction, entity, table, action, projectId, memberId,
+            var write = await WriteAsync(connection, transaction, action, projectId, memberId,
                 session.SessionId, request, ct);
             result = write.Result;
             writtenId = write.Id;
-            writtenTitle = request.Title?.Trim();
-            writtenStatus = request.Status;
+            writtenTitle = write.Title;
         }
         else
         {
             result = action == "list"
-                ? await ReadPageAsync(connection, transaction, entity, table, projectId, request, ct)
-                : new { item = await GetAsync(connection, transaction, entity, table, projectId, request.Id!.Value, ct) };
+                ? await ReadPageAsync(connection, transaction, projectId, request, ct)
+                : new { item = await GetAsync(connection, transaction, projectId, request.Id!.Value, ct) };
         }
         transaction.Commit();
 
-        if (writtenId is long id && discord is not null)
+        if (discord is not null)
         {
-            string title = writtenTitle ?? await ReadTitleAsync(projectId, entity, id, ct);
-            await discord.AfterWriteAsync(projectId, entity, action, id, title, writtenStatus, ct);
-        }
-        if (entity == "document" && discord is not null)
+            if (writtenId is long id)
+                await discord.AfterDocumentWriteAsync(projectId, action, id, writtenTitle!, ct);
             await discord.PublishPendingDocumentsAsync(projectId, ct);
+        }
         return result;
-    }
-
-    private async Task<string> ReadTitleAsync(long projectId, string entity, long id, CancellationToken ct)
-    {
-        await using var connection = database.CreateConnection();
-        await connection.OpenAsync(ct);
-        using var command = connection.CreateCommand();
-        string table = entity switch
-        {
-            "initiative" => "Initiative",
-            "work_item" => "WorkItem",
-            _ => "Document"
-        };
-        command.CommandText = $"SELECT Title FROM {table} WHERE ID=$id AND ProjectID=$project;";
-        command.Parameters.AddWithValue("$id", id);
-        command.Parameters.AddWithValue("$project", projectId);
-        return Convert.ToString(await command.ExecuteScalarAsync(ct)) ?? $"#{id}";
     }
 }
