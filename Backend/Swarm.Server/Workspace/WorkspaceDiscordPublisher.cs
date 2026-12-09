@@ -5,10 +5,25 @@ using Swarm.Server.Db;
 
 namespace Swarm.Server.Workspace;
 
-public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClient rest) : IWorkspaceDiscordPublisher
+public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClient rest,
+    ILogger<WorkspaceDiscordPublisher> logger) : IWorkspaceDiscordPublisher
 {
-    /// <summary>Only documents are published; Jira-backed initiatives and work items are not.</summary>
     public async Task AfterDocumentWriteAsync(long projectId, string action, long documentId, string title,
+        CancellationToken ct)
+    {
+        try
+        {
+            await PublishDocumentChangeAsync(projectId, action, documentId, title, ct);
+        }
+        catch (Exception error) when (IsDiscordFailure(error, ct))
+        {
+            logger.LogWarning(error,
+                "Could not publish document {DocumentId} change to Discord; pending revisions will be retried.",
+                documentId);
+        }
+    }
+
+    private async Task PublishDocumentChangeAsync(long projectId, string action, long documentId, string title,
         CancellationToken ct)
     {
         await using var connection = database.CreateConnection();
@@ -17,9 +32,9 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
         using var mapping = connection.CreateCommand();
         mapping.CommandText = """
             SELECT t.ID, t.DiscordThreadID
-            FROM Document e
-            JOIN Thread t ON t.ID=e.ThreadID
-            WHERE e.ID=$id AND e.ProjectID=$project;
+            FROM Document d
+            JOIN Thread t ON t.ID=d.ThreadID
+            WHERE d.ID=$id AND d.ProjectID=$project;
             """;
         mapping.Parameters.AddWithValue("$id", documentId);
         mapping.Parameters.AddWithValue("$project", projectId);
@@ -63,69 +78,167 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT r.DocumentID, r.RevisionNo, r.Markdown, d.Title,
-                   t.ID, t.DiscordThreadID
-            FROM DocumentRevision r
-            JOIN Document d ON d.ID=r.DocumentID
-            LEFT JOIN Thread t ON t.ID=d.ThreadID
-            WHERE d.ProjectID=$project AND d.DeletedAt IS NULL AND r.PublishState='pending'
-            ORDER BY r.DocumentID, r.RevisionNo;
-            """;
-        command.Parameters.AddWithValue("$project", projectId);
-        await using var reader = await command.ExecuteReaderAsync(ct);
-        var revisions = new List<(long DocumentId, int RevisionNo, string Markdown, string Title,
-            long? ThreadRowId, ulong? ThreadId)>();
-        while (await reader.ReadAsync(ct))
-        {
-            ulong? threadId = reader[5] is DBNull ? null :
-                ulong.TryParse((string)reader[5], out var id) ? id : null;
-            revisions.Add((reader.GetInt64(0), reader.GetInt32(1), (string)reader[2],
-                (string)reader[3], reader[4] is DBNull ? null : reader.GetInt64(4), threadId));
-        }
-        await reader.DisposeAsync();
+        string staleBefore = DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O");
+        var revisions = await ReadPendingRevisionsAsync(connection, projectId, staleBefore, ct);
+        var blockedDocuments = new HashSet<long>();
 
         foreach (var revision in revisions)
         {
-            ulong? threadId = revision.ThreadId;
-            if (threadId is null)
-                threadId = await EnsureThreadAsync(connection, projectId, revision.DocumentId,
-                    revision.Title, ct);
-            if (threadId is not ulong destination)
+            if (blockedDocuments.Contains(revision.DocumentId))
                 continue;
 
-            var parts = Split(revision.Markdown, 1800);
-            for (int index = 0; index < parts.Count; index++)
-            {
-                var message = await rest.SendMessageAsync(destination,
-                    new MessageProperties
-                    {
-                        Content = $"**Revision {revision.RevisionNo} - part {index + 1}/{parts.Count}**\n{parts[index]}"
-                    },
-                    cancellationToken: ct);
-                using var insert = connection.CreateCommand();
-                insert.CommandText = """
-                    INSERT INTO DocumentMessage (DocumentID, RevisionNo, PartIndex, DiscordMessageID, PublishedAt)
-                    VALUES ($document, $revision, $part, $message, $now);
-                    """;
-                insert.Parameters.AddWithValue("$document", revision.DocumentId);
-                insert.Parameters.AddWithValue("$revision", revision.RevisionNo);
-                insert.Parameters.AddWithValue("$part", index);
-                insert.Parameters.AddWithValue("$message", message.Id.ToString());
-                insert.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
-                await insert.ExecuteNonQueryAsync(ct);
-            }
+            string claimTime = DateTimeOffset.UtcNow.ToString("O");
+            if (!await TryClaimRevisionAsync(connection, revision.DocumentId, revision.RevisionNo,
+                claimTime, staleBefore, ct))
+                continue;
 
-            using var published = connection.CreateCommand();
-            published.CommandText = """
-                UPDATE DocumentRevision SET PublishState='published'
-                WHERE DocumentID=$document AND RevisionNo=$revision;
-                """;
-            published.Parameters.AddWithValue("$document", revision.DocumentId);
-            published.Parameters.AddWithValue("$revision", revision.RevisionNo);
-            await published.ExecuteNonQueryAsync(ct);
+            try
+            {
+                ulong? threadId = revision.ThreadId;
+                if (threadId is null)
+                    threadId = await EnsureThreadAsync(connection, projectId, revision.DocumentId,
+                        revision.Title, ct);
+                if (threadId is not ulong destination)
+                {
+                    await ReleaseRevisionClaimAsync(connection, revision.DocumentId, revision.RevisionNo,
+                        claimTime, ct);
+                    continue;
+                }
+
+                var parts = Split(revision.Markdown, 1800);
+                var publishedParts = await ReadPublishedPartsAsync(connection, revision.DocumentId,
+                    revision.RevisionNo, ct);
+                for (int index = 0; index < parts.Count; index++)
+                {
+                    if (publishedParts.Contains(index))
+                        continue;
+
+                    var message = await rest.SendMessageAsync(destination,
+                        new MessageProperties
+                        {
+                            Content = $"**Revision {revision.RevisionNo} - part {index + 1}/{parts.Count}**\n{parts[index]}"
+                        },
+                        cancellationToken: ct);
+                    using var insert = connection.CreateCommand();
+                    insert.CommandText = """
+                        INSERT INTO DocumentMessage (DocumentID, RevisionNo, PartIndex, DiscordMessageID, PublishedAt)
+                        VALUES ($document, $revision, $part, $message, $now);
+                        """;
+                    insert.Parameters.AddWithValue("$document", revision.DocumentId);
+                    insert.Parameters.AddWithValue("$revision", revision.RevisionNo);
+                    insert.Parameters.AddWithValue("$part", index);
+                    insert.Parameters.AddWithValue("$message", message.Id.ToString());
+                    insert.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+                    await insert.ExecuteNonQueryAsync(ct);
+                }
+
+                using var published = connection.CreateCommand();
+                published.CommandText = """
+                    UPDATE DocumentRevision
+                    SET PublishState='published', PublishClaimedAt=NULL
+                    WHERE DocumentID=$document AND RevisionNo=$revision
+                      AND PublishState='publishing' AND PublishClaimedAt=$claim;
+                    """;
+                published.Parameters.AddWithValue("$document", revision.DocumentId);
+                published.Parameters.AddWithValue("$revision", revision.RevisionNo);
+                published.Parameters.AddWithValue("$claim", claimTime);
+                await published.ExecuteNonQueryAsync(ct);
+            }
+            catch (Exception error) when (IsDiscordFailure(error, ct))
+            {
+                logger.LogWarning(error,
+                    "Could not publish document {DocumentId} revision {RevisionNo}; it will remain pending.",
+                    revision.DocumentId, revision.RevisionNo);
+                blockedDocuments.Add(revision.DocumentId);
+                await ReleaseRevisionClaimAsync(connection, revision.DocumentId, revision.RevisionNo,
+                    claimTime, CancellationToken.None);
+            }
+            catch
+            {
+                await ReleaseRevisionClaimAsync(connection, revision.DocumentId, revision.RevisionNo,
+                    claimTime, CancellationToken.None);
+                throw;
+            }
         }
+    }
+
+    private static async Task<List<PendingRevision>> ReadPendingRevisionsAsync(SqliteConnection connection,
+        long projectId, string staleBefore, CancellationToken ct)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT r.DocumentID, r.RevisionNo, r.Markdown, d.Title, t.DiscordThreadID
+            FROM DocumentRevision r
+            JOIN Document d ON d.ID=r.DocumentID
+            LEFT JOIN Thread t ON t.ID=d.ThreadID
+            WHERE d.ProjectID=$project AND d.DeletedAt IS NULL
+              AND (r.PublishState='pending'
+                   OR (r.PublishState='publishing' AND r.PublishClaimedAt<$staleBefore))
+            ORDER BY r.DocumentID, r.RevisionNo;
+            """;
+        command.Parameters.AddWithValue("$project", projectId);
+        command.Parameters.AddWithValue("$staleBefore", staleBefore);
+        var revisions = new List<PendingRevision>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            ulong? threadId = reader[4] is DBNull ? null :
+                ulong.TryParse((string)reader[4], out var id) ? id : null;
+            revisions.Add(new(reader.GetInt64(0), reader.GetInt32(1), (string)reader[2],
+                (string)reader[3], threadId));
+        }
+        return revisions;
+    }
+
+    internal static async Task<bool> TryClaimRevisionAsync(SqliteConnection connection, long documentId,
+        int revisionNo, string claimTime, string staleBefore, CancellationToken ct)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE DocumentRevision
+            SET PublishState='publishing', PublishClaimedAt=$claim
+            WHERE DocumentID=$document AND RevisionNo=$revision
+              AND (PublishState='pending'
+                   OR (PublishState='publishing' AND PublishClaimedAt<$staleBefore));
+            """;
+        command.Parameters.AddWithValue("$claim", claimTime);
+        command.Parameters.AddWithValue("$document", documentId);
+        command.Parameters.AddWithValue("$revision", revisionNo);
+        command.Parameters.AddWithValue("$staleBefore", staleBefore);
+        return await command.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    internal static async Task ReleaseRevisionClaimAsync(SqliteConnection connection, long documentId,
+        int revisionNo, string claimTime, CancellationToken ct)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE DocumentRevision
+            SET PublishState='pending', PublishClaimedAt=NULL
+            WHERE DocumentID=$document AND RevisionNo=$revision
+              AND PublishState='publishing' AND PublishClaimedAt=$claim;
+            """;
+        command.Parameters.AddWithValue("$document", documentId);
+        command.Parameters.AddWithValue("$revision", revisionNo);
+        command.Parameters.AddWithValue("$claim", claimTime);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<HashSet<int>> ReadPublishedPartsAsync(SqliteConnection connection,
+        long documentId, int revisionNo, CancellationToken ct)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT PartIndex FROM DocumentMessage
+            WHERE DocumentID=$document AND RevisionNo=$revision;
+            """;
+        command.Parameters.AddWithValue("$document", documentId);
+        command.Parameters.AddWithValue("$revision", revisionNo);
+        var parts = new HashSet<int>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            parts.Add(reader.GetInt32(0));
+        return parts;
     }
 
     private async Task<ulong?> EnsureThreadAsync(SqliteConnection connection, long projectId,
@@ -152,13 +265,12 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
             INSERT INTO Thread (ChannelID, DiscordThreadID, Title, CreatedAt)
             SELECT ID, $thread, $title, $now FROM Channel
             WHERE DiscordChannelID=$channel;
-            SELECT last_insert_rowid();
             """;
         insert.Parameters.AddWithValue("$thread", thread.Id.ToString());
         insert.Parameters.AddWithValue("$title", title);
         insert.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
         insert.Parameters.AddWithValue("$channel", channelIdText);
-        await insert.ExecuteScalarAsync(ct);
+        await insert.ExecuteNonQueryAsync(ct);
         long threadRowId = await ScalarAsync(connection, "SELECT ID FROM Thread WHERE DiscordThreadID=$thread;",
             ("$thread", thread.Id.ToString()), ct);
 
@@ -178,6 +290,10 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
                 .WithLocked(true), null, ct);
     }
 
+    private static bool IsDiscordFailure(Exception error, CancellationToken ct) =>
+        error is RestException or HttpRequestException ||
+        error is OperationCanceledException && !ct.IsCancellationRequested;
+
     private static async Task<long> ScalarAsync(SqliteConnection connection, string sql,
         (string Name, object? Value) parameter, CancellationToken ct)
     {
@@ -190,7 +306,7 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
     private static List<string> Split(string text, int maxLength)
     {
         if (string.IsNullOrWhiteSpace(text))
-            return new List<string> { "" };
+            return [""];
         var parts = new List<string>();
         int start = 0;
         while (start < text.Length)
@@ -201,4 +317,7 @@ public sealed class WorkspaceDiscordPublisher(DatabaseService database, RestClie
         }
         return parts;
     }
+
+    private sealed record PendingRevision(long DocumentId, int RevisionNo, string Markdown, string Title,
+        ulong? ThreadId);
 }

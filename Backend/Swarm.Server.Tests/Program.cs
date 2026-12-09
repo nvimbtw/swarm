@@ -11,6 +11,7 @@ using Swarm.Server.Controllers;
 using Swarm.Server.Diagnostics;
 using DiscordBot.Commands;
 using NetCord.Services.ApplicationCommands;
+using NetCord;
 
 if (args.Contains("--serve"))
 {
@@ -109,6 +110,14 @@ Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be dis
 Check(commandNames.Contains("work"), "Work command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 Check(commandNames.Contains("track"), "Track command must be discoverable");
+Check(ProjectCommandAuthorization.CanManageProjectChannels(1, 2, (Permissions)0,
+    [(3, "Admin")], [3]), "The Admin role can manage project channels");
+Check(ProjectCommandAuthorization.CanManageProjectChannels(1, 2, (Permissions)0,
+    [(3, "Owner")], [3]), "The Owner role can manage project channels");
+Check(ProjectCommandAuthorization.CanManageProjectChannels(1, 2, Permissions.ManageChannels,
+    [], []), "Manage Channels permission can manage project channels");
+Check(ProjectCommandAuthorization.CanManageProjectChannels(1, 2, (Permissions)0,
+    [(3, "Member")], [3]) == false, "Ordinary members cannot manage project channels");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();

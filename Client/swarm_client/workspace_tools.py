@@ -169,7 +169,7 @@ def register_workspace_tools(server, call):
 
     @server.tool(annotations=WRITE)
     async def document_create(title: Title, ctx: Context, markdown: Markdown = "") -> dict:
-        """Create a project document and its first revision. Discord publishing is pending."""
+        """Create a project document and its first revision; pending Discord publication is retried later."""
         return await execute("document", "create", ctx, title=title, markdown=markdown)
 
     @server.tool(annotations=READ)
@@ -186,7 +186,7 @@ def register_workspace_tools(server, call):
 
     @server.tool(annotations=DELETE)
     async def document_delete(id: ItemId, expected_version: Version, ctx: Context) -> dict:
-        """Soft-delete a document; retain its revision and future Discord publishing history."""
+        """Soft-delete a document while retaining its revisions and Discord publication history."""
         return await execute("document", "delete", ctx, id=id, expectedVersion=expected_version)
 
     @server.tool(annotations=READ)

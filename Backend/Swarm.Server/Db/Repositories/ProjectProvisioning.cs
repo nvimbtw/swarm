@@ -34,17 +34,22 @@ public sealed class ProjectProvisioning(DatabaseService database)
             long serverId = await Scalar("SELECT ID FROM Server WHERE DiscordGuildID=$id;", ("$id", guild));
             await Execute("INSERT INTO Project (ServerID, Key, Name) VALUES ($server, $key, $name) ON CONFLICT(Key) DO NOTHING;",
                 ("$server", serverId), ("$key", key), ("$name", name));
+            long? storedServerId = await NullableScalar(
+                "SELECT ServerID FROM Project WHERE Key=$key;", ("$key", key));
+            if (storedServerId != serverId)
+                throw new InvalidOperationException("Project key already belongs to a different server.");
+
             await Execute("""
                 UPDATE Project SET Name=$name,
                     RepositoryURL=COALESCE($repository, RepositoryURL),
                     JiraProjectKey=COALESCE($jira, JiraProjectKey)
-                WHERE Key=$key;
+                WHERE Key=$key AND ServerID=$server;
                 """, ("$name", name), ("$repository", project["RepositoryUrl"]),
-                ("$jira", jiraProjectKey), ("$key", key));
+                ("$jira", jiraProjectKey), ("$key", key), ("$server", serverId));
             if (project["DiscordCategoryId"] is { } categoryId)
             {
-                await Execute("UPDATE Project SET DiscordCategoryID=$category WHERE Key=$key;",
-                    ("$category", categoryId), ("$key", key));
+                await Execute("UPDATE Project SET DiscordCategoryID=$category WHERE Key=$key AND ServerID=$server;",
+                    ("$category", categoryId), ("$key", key), ("$server", serverId));
             }
             foreach (var channel in project.GetSection("Channels").GetChildren())
             {
@@ -54,16 +59,14 @@ public sealed class ProjectProvisioning(DatabaseService database)
                 {
                     await Execute("""
                         INSERT INTO Channel (ProjectID, DiscordChannelID, Name, Type)
-                        SELECT ID, $channel, $name, $type FROM Project WHERE Key=$key
+                        SELECT ID, $channel, $name, $type FROM Project WHERE Key=$key AND ServerID=$server
                         ON CONFLICT(DiscordChannelID) DO UPDATE SET
-                            ProjectID=(SELECT ID FROM Project WHERE Key=$key),
+                            ProjectID=(SELECT ID FROM Project WHERE Key=$key AND ServerID=$server),
                             Name=excluded.Name, Type=excluded.Type;
                         """, ("$channel", channelId), ("$name", channelName), ("$type", type),
-                        ("$key", key));
+                        ("$key", key), ("$server", serverId));
                 }
             }
-            if (await Scalar("SELECT ServerID FROM Project WHERE Key=$key;", ("$key", key)) != serverId)
-                throw new InvalidOperationException("Project key already belongs to a different server.");
             foreach (var member in project.GetSection("MemberDiscordIds").GetChildren())
             {
                 string owner = member.Value ?? throw new InvalidOperationException("Member ID is required.");
@@ -74,6 +77,12 @@ public sealed class ProjectProvisioning(DatabaseService database)
                     """, ("$user", userId), ("$server", serverId), ("$name", owner));
             }
             transaction.Commit();
+
+            async Task<long?> NullableScalar(string sql, params (string Name, object? Value)[] args)
+            {
+                var result = await DatabaseQueries.ScalarLongAsync(connection, transaction, sql, default, args);
+                return result == 0 ? null : result;
+            }
         }
     }
 }
