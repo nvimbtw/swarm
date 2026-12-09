@@ -25,6 +25,8 @@ Discord commands:
 | `/ping` | Checks that the bot is alive. |
 | `/swarm-pair`, `/swarm-disconnect` | Pair a local connector; disconnect one of your sessions. |
 | `/agent session prompt [model] [reasoning] [delivery]` | Sends a prompt to a connected harness session. |
+| `/work prompt` | Sends a prompt to your default worker for this channel/thread (or everywhere). |
+| `/setup-worker set\|show\|clear` | Chooses, shows or removes the default session `/work` uses. |
 | `/setup-project ProjectName [ProjectKey] [RepositoryUrl] [jira-project]` | Creates the project category with `#initiatives`, the `#jira` forum, `#prs`, `#docs` and `#stats`; `jira-project` links its Jira project (e.g. `SWARM`). |
 | `/clean-project ProjectKey` | Deletes the project's channels (forum included) and category. |
 | `/setup-roles` | Creates the default Swarm roles. |

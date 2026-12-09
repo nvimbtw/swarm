@@ -11,8 +11,24 @@ verb = args[1]
 state = Path(__file__).with_name("t3_state.json")
 config = json.loads(state.read_text())
 if verb == "show":
+    with state.with_suffix(".shown").open("a") as log:
+        log.write(args[-1] + "\n")
+    if config.get("gone"):
+        print(f"Thread {args[-1]} is no longer available.", file=sys.stderr)
+        sys.exit(1)
+    related = config.get("threads", {})
+    if args[-1] in related:
+        # Other threads: {"parent": ..., "relationship": "subagent" | None, "settled": bool}.
+        parent = related[args[-1]]
+        print(json.dumps({"thread": {"threadId": args[-1], "parentThreadId": parent["parent"],
+                                     "relationshipToParent": parent["relationship"],
+                                     "settled": parent.get("settled", False)}}))
+        sys.exit(0)
     assert args[-1] == config["id"]
-    print(json.dumps({"thread": {"threadId": config["id"], "worktreePath": config["workspace"]}}))
+    print(json.dumps({"thread": {"threadId": config["id"], "worktreePath": config["workspace"],
+                                 "model": config.get("model"), "archived": config.get("archived", False),
+                                 "settled": config.get("settled", False),
+                                 "parentThreadId": None, "relationshipToParent": None}}))
 elif verb == "list":
     print(json.dumps([{"threadId": config["id"]}]))
 elif verb == "send":

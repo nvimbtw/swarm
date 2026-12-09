@@ -79,6 +79,8 @@ The connector's project label is not an access grant. The operator can provision
 
 Use that exact `Key` with `swarm connect --project swarm`. Startup creates the Server/Project and grants the configured users active Member rows. This provisioning is additive: removing an ID from configuration does not revoke existing membership. To revoke it, set that member's LeftAt in the database and remove the configuration grant so startup does not reactivate it. All active members of the same server can use that server's projects; project-specific roles/invitations are not implemented. `/setup-project` also creates the same project/Channel records directly in Discord and `/clean-project` deletes the project's mapped channels and category.
 
+The same membership gates Discord prompts to Swarm-mode sessions: `/agent` (and every `AgentRouter` delivery) accepts prompts from the session owner or from an active member of the session's project server. A Swarm session whose label isn't provisioned, or whose owner isn't an active member, is owner only. Solo sessions are always owner only.
+
 Every workspace call checks the attached session's paired owner against current database membership. It never trusts project, author or session overrides from a tool. Existing session registration and Discord tools continue working for labels that are not provisioned, but workspace tools return `project_unavailable_or_not_allowed` for them.
 
 ## Jira tracker tools

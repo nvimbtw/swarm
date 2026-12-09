@@ -24,6 +24,19 @@ def backend_origin(value):
     return parsed.geturl().rstrip("/")
 
 
+# Fixed namespace: changing it would give every connected conversation a new Swarm session ID.
+SESSION_NAMESPACE = uuid.UUID("6f3a1c52-8d0e-4b7a-9c61-2f5e8b0d4a17")
+
+
+def stable_session_id(machine_id, owner_id, origin, harness, native_id):
+    """The same harness conversation always maps to the same Swarm session ID.
+
+    Scoped by installation (machine), Discord owner and backend, so a re-pair as
+    another user or a second backend never collides with an existing row."""
+    key = "\n".join(str(part) for part in ("swarm-session/v1", machine_id, owner_id, origin, harness, native_id))
+    return str(uuid.uuid5(SESSION_NAMESPACE, key))
+
+
 def read_json(path, default):
     try:
         return json.loads(path.read_text())

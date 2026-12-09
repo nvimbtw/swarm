@@ -23,7 +23,7 @@ public sealed class SessionRegistry(SessionRepository data)
 
         await data.RegisterSessionAsync(identity, request, ct);
         var session = new RegisteredSession(request.SessionId, connectionId, identity, request.Name,
-            request.ProjectId, request.Harness, request.Mode, DateTimeOffset.UtcNow, request.Control);
+            request.ProjectId, request.Harness, request.Mode, DateTimeOffset.UtcNow, request.Control, request.Model);
         lock (_gate) _sessions[request.SessionId] = session;
         return session;
     }
@@ -64,18 +64,61 @@ public sealed class SessionRegistry(SessionRepository data)
         foreach (var id in ids) await data.SetSessionStateAsync(id, "disconnected", ct);
     }
 
-    public static bool CanUse(RegisteredSession session, string userId) =>
-        session.Control && session.Harness is ("codex" or "claude" or "t3") &&
-        (session.Identity.OwnerId == userId || session.Mode == "swarm");
+    /// <summary>Whether a session accepts Discord prompts at all (connector control + supported harness).</summary>
+    public static bool IsControllable(RegisteredSession session) =>
+        session.Control && session.Harness is ("codex" or "claude" or "t3");
 
-    public RegisteredSession? FindAvailable(string userId, Guid sessionId)
+    /// <summary>
+    /// The single authorization decision for prompting a session. Solo: owner only. Swarm: the owner, plus
+    /// active members of the session's project; a project that isn't set up falls back to owner only.
+    /// <paramref name="project"/> is the live membership lookup (null when the project isn't set up).
+    /// </summary>
+    public static SessionAccess Decide(RegisteredSession session, string userId, SwarmProjectAccess? project)
     {
-        lock (_gate) return _sessions.TryGetValue(sessionId, out var session) && CanUse(session, userId) ? session : null;
+        if (!IsControllable(session)) return new(SessionAccessResult.Unavailable);
+        if (session.Identity.OwnerId == userId) return new(SessionAccessResult.Allowed, session);
+        if (session.Mode != "swarm") return new(SessionAccessResult.Unavailable);
+        if (project is null) return new(SessionAccessResult.ProjectNotSetUp, session);
+        return project.CallerIsMember
+            ? new(SessionAccessResult.Allowed, session, project.ProjectName)
+            : new(SessionAccessResult.NotProjectMember, session, project.ProjectName);
     }
 
-    public RegisteredSession[] Available(string userId)
+    /// <summary>Authoritative server-side check used by every path that prompts or describes a session.</summary>
+    public async Task<SessionAccess> CheckAccessAsync(string userId, Guid sessionId, CancellationToken ct = default)
     {
-        lock (_gate) return _sessions.Values.Where(x => CanUse(x, userId)).ToArray();
+        RegisteredSession? session;
+        lock (_gate) _sessions.TryGetValue(sessionId, out session);
+        if (session is null || !IsControllable(session)) return new(SessionAccessResult.Unavailable);
+        // Owners and Solo sessions never need the membership lookup.
+        if (session.Identity.OwnerId == userId || session.Mode != "swarm") return Decide(session, userId, null);
+        var project = await data.GetSwarmProjectAccessAsync(session.ProjectId, session.Identity.OwnerId, userId, ct);
+        var access = Decide(session, userId, project);
+        // The session may have re-registered (e.g. switched to Solo) while membership was read.
+        lock (_gate)
+            return _sessions.TryGetValue(sessionId, out var current) && current == session
+                ? access : new(SessionAccessResult.Unavailable);
+    }
+
+    public async Task<RegisteredSession?> FindAvailableAsync(string userId, Guid sessionId, CancellationToken ct = default) =>
+        (await CheckAccessAsync(userId, sessionId, ct)) is { Allowed: true } access ? access.Session : null;
+
+    /// <summary>Sessions <paramref name="userId"/> may prompt, for pickers. Uses one membership query.</summary>
+    public async Task<RegisteredSession[]> AvailableAsync(string userId, CancellationToken ct = default)
+    {
+        RegisteredSession[] candidates;
+        lock (_gate) candidates = _sessions.Values.Where(IsControllable).ToArray();
+        if (candidates.All(x => x.Identity.OwnerId == userId || x.Mode != "swarm"))
+            return candidates.Where(x => x.Identity.OwnerId == userId).ToArray();
+        var peers = await data.GetSwarmPeersAsync(userId, ct);
+        return candidates.Where(x => x.Identity.OwnerId == userId ||
+            (x.Mode == "swarm" && peers.Contains((x.ProjectId, x.Identity.OwnerId)))).ToArray();
+    }
+
+    /// <summary>Whether any connector currently registers this session, regardless of who may use it.</summary>
+    public bool IsRegistered(Guid sessionId)
+    {
+        lock (_gate) return _sessions.ContainsKey(sessionId);
     }
 
     public RegisteredSession[] List(string ownerId)

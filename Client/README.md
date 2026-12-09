@@ -64,7 +64,7 @@ Native Codex requires a live thread on the daemon and the `thread/queue/*` and `
 
 T3 requires the host CLI with `thread show --json` and `thread send --wait --json` (verified read-only with v0.1.14-nightly.20261130.5479). The connector resolves the executable from `T3CODE_CLI_PATH`, `PATH`, or `~/.t3/bin/t3` and passes `T3CODE_HOME` as `--base-dir` when set. The CLI authenticates to the running local T3 server. It queues behind active work and preserves the thread's selected provider and settings. If the CLI returns while waiting for local input, Swarm reports an unconfirmed result and directs the user to T3. It does not collect a later result from that run. Other queued requests can still be submitted.
 
-For T3, MCP readiness records the last successful verification in that thread. A fully ready attachment returns `status: registered`, `delivery.ready: true`, and `mcp.ready: true`. An unfinished controlled setup may return nonzero with a registered attachment and follow-up instructions. Reconnecting the same conversation/workspace/project reuses its Swarm session ID. `connect` saves backend, project, and mode preferences under `.swarm/config.json`.
+For T3, MCP readiness records the last successful verification in that thread. A fully ready attachment returns `status: registered`, `delivery.ready: true`, and `mcp.ready: true`. An unfinished controlled setup may return nonzero with a registered attachment and follow-up instructions. The Swarm session ID is derived from the conversation ID (with the machine, paired Discord owner and backend), so reconnecting the same conversation, including after a connector restart, keeps its session ID, Discord defaults and request history. `connect` saves backend, project, and mode preferences under `.swarm/config.json`.
 
 ## Use from Discord
 
@@ -81,9 +81,11 @@ For T3, MCP readiness records the last successful verification in that thread. A
 | `model`, `reasoning` | Optional; choices come from that daemon. Explicit changes persist for subsequent Codex turns. |
 | `delivery` | Defaults to Queue. The picker offers Inject only for native Codex, where it steers the current active turn and rejects model/reasoning changes. |
 
-Solo permits only the paired Discord owner. Swarm permits any Discord user able to invoke the bot; there is no project-membership or guild scoping yet. Choose Swarm only when that sharing is intended.
+Solo permits only the paired Discord owner. Swarm also permits active members of the session's project (the backend's provisioned `Member` rows for that project's server); everyone else gets a private refusal naming the project. If the `--project` label isn't provisioned on the backend, or you aren't an active member of it, a Swarm session stays owner only. Choose Swarm only when that sharing is intended.
 
 `/agent` creates a public receipt containing the full prompt and selected agent before delivery. Results reply to that receipt and include an “In response to” excerpt, so the conversation stays understandable even if the receipt is later deleted. The receipt ID is also included in the native prompt for explicit MCP replies.
+
+`/setup-worker set session:… scope:here|everywhere` saves a default session for `/work prompt:…`: `here` is the current channel or thread, `everywhere` is your personal default. `/setup-worker show` lists both and `/setup-worker clear scope:…` removes one (replies are private). `/work` uses the channel/thread default first, then the personal one, and otherwise behaves exactly like `/agent` with that session. An offline or no-longer-usable default is reported and nothing is sent; `/work` never falls back to another session, including from an offline channel default to the personal default. Defaults follow the stable session ID, so they survive reconnects.
 
 `queued` means the connector accepted the request. The turn may still be waiting to start. Requests wait for current work and native queued input to finish. Completion, failure, interruption, or uncertain delivery is posted to the originating channel with the request UUID. Injected requests share the active turn's result and receive output completed after injection. When the native CLI consumes a queued prompt before Swarm starts it, the connector adopts the turn using the exact request/client ID instead of reporting a false delivery failure. Genuine uncertainty still requires checking local Codex before resending. During a rolling backend upgrade, successful responses without a prompt receipt carry a quoted prompt excerpt in the message body.
 
@@ -112,9 +114,11 @@ Claude Code queues one outstanding Swarm channel event at a time. The agent must
 
 ### T3 Code MCP
 
-`connect` returns `mcp.server_config` with the exact stdio command and args. Add it under the name `swarm` in T3's MCP server settings. The connection skill can use `t3_mcp_servers_read` and `t3_mcp_server_update` where available. Preserve any different existing entry. Then call `swarm_status` inside the attached thread. If the provider doesn't pick up the configuration, restart its session for the same T3 thread and call the tool again.
+`connect` returns `mcp.server_config` with the exact stdio command and args. Add it under the name `swarm-t3` (`mcp.server_name`) in T3's MCP server settings. Don't name it `swarm`: T3 also hands its own servers to Codex threads, and a T3 entry that shares a name with the `swarm` entry in `~/.codex/config.toml` makes Codex drop the thread ID at random. The connection skill can use `t3_mcp_servers_read` and `t3_mcp_server_update` where available. Preserve any different existing entry. Then call `swarm_status` inside the attached thread. If the provider doesn't pick up the configuration, restart its session for the same T3 thread and call the tool again.
 
-T3's stdio server must receive the thread's `T3CODE_THREAD_ID` from the provider. A missing identity fails closed. For Codex this requires a T3 version with per-thread stdio environment injection. Claude Code uses the T3 provider's agent environment. `mcp.ready` becomes true only after a successful call from the thread with the installed configuration. Never put a thread ID in a shared server's environment manually. [T3 Codex stdio identity support](https://github.com/pingdotgg/t3code/pull/39414)
+T3's stdio server must receive the thread's `T3CODE_THREAD_ID` from the provider. A missing identity fails closed: the server stays up and each call returns `t3_thread_identity_missing`. Every automatic MCP mode (`--auto`, `--auto-harness claude|t3`) treats a set `T3CODE_THREAD_ID` as the identity, the same rule `connect` uses. So after a T3 thread switches from Claude to Codex, the Codex `swarm` entry keeps the thread's Swarm identity, and the `swarm-t3` entry may report the missing identity on that provider.
+
+A T3 subagent thread (`relationshipToParent: "subagent"`) acts as its nearest connected ancestor's session, up to four levels: same owner, same permissions, posts attributed to that session. `swarm_status` shows `via_subagent_thread`. A subagent cannot call `swarm_disconnect` (`disconnect_from_subagent_not_allowed`). The parent is checked against the live registry on every call, so disconnecting the parent cuts off its subagents too. For Codex this requires a T3 version with per-thread stdio environment injection. Claude Code uses the T3 provider's agent environment. `mcp.ready` becomes true only after a successful call from the thread with the installed configuration. Never put a thread ID in a shared server's environment manually. [T3 Codex stdio identity support](https://github.com/pingdotgg/t3code/pull/39414)
 
 For metadata-only attachments or a harness with a conversation-scoped MCP configuration, **manual stdio setup** is still available with an explicit binding. Replace the paths, backend, and Swarm session ID returned by `connect`:
 
@@ -176,7 +180,7 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 
 | Symptom | Check or action |
 | --- | --- |
-| Empty Discord session picker | Check `registration.control` and `delivery.ready`. Metadata-only sessions are hidden. Solo also requires the paired Discord account. |
+| Empty Discord session picker | Check `registration.control` and `delivery.ready`. Metadata-only sessions are hidden. Solo also requires the paired Discord account; Swarm requires the paired account or active membership of the session's provisioned project. Ended conversations (settled/archived/deleted T3 thread, unloaded Codex thread, exited or `/clear`ed Claude session) are unregistered by the connector within about 30 seconds (`SWARM_LIVENESS_SECONDS`); connect again to bring one back under the same ID. |
 | `mcp_live_reload_unavailable` / `mcp_config_unavailable` | Run the full `mcp.registration_command` printed by `connect` in the same Codex profile. If config could not be read, check any existing entry with `codex mcp get swarm` first. Keep the connector running, restart Codex, resume the same thread, and retry `connect` to verify readiness. |
 | `mcp_config_conflict` | Another `swarm` MCP entry exists; the connector preserves it. Inspect that entry before deciding how to resolve the conflict. |
 | `pairing_required` | Pair again if the credential was revoked, replaced, or the backend database was reset. Credentials persist across ordinary backend restarts. |
@@ -185,7 +189,7 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 | Updated code seems unchanged | Check the running version. Restart the connector and reattach its sessions when no active work will be disturbed; editing files does not reload Python. |
 | `unknown` delivery or connection lost | Check the local conversation before resending. Accepted work may still be running. |
 
-Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by the harness can continue. Connector restarts discard local attachments and waiting requests but retain credentials. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
+Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by the harness can continue. Connector restarts discard local attachments and waiting requests but retain credentials; reconnecting a conversation afterwards restores the same session ID. The backend drops a connector that stops answering WebSocket pings within about a minute, so its sessions leave the pickers. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
 
 ## Manage Jira issues and documents
 
@@ -227,8 +231,11 @@ After updating the connector, restart the shared service when it will not disrup
 
 ```bash
 dotnet run --project Backend/Swarm.Server.Tests
+Client/.venv/bin/python -m pip install -e Client
 Client/.venv/bin/python -m unittest discover -s Client/tests -v
 ```
+
+Run the Python suite from a venv with this checkout installed editable (`pip install -e Client`). The integration tests start `python -m swarm_client.cli` subprocesses, so a venv whose editable install points at another checkout or worktree tests that code instead. They are skipped, not failed, until `Backend/Swarm.Server.Tests` has been built.
 
 The tests exercise the real ASP.NET controllers, shared connector, and stdio MCP process using a Unix-socket WebSocket Codex fixture, a T3 CLI fixture and a Claude Channels protocol fixture, without Discord credentials or inference calls. They cover ownership, multiplexing, queue/inject races, duplicate requests, reconnect, cancellation, correlated results, chat history, channel/thread replies, and uncertain send handling. Discord REST checks use a fake HTTP handler to verify permission denials, private-thread membership, reply references, mentions, and history ordering. Test-only Discord endpoints are absent from production.
 

@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 
 from .harness import HarnessError, prompt_text, validate_queue_options
-from .mcp_setup import server_command
+from .mcp_setup import T3_SERVER_NAME, server_command
 from .protocol import MAX_OUTPUT_CHARS
 
 MAX_CLI_BYTES = 1024 * 1024
+# `t3 thread show` reports a deleted or unknown thread on stderr with this text.
+GONE_MARKER = b"no longer available"
 
 
 class T3Adapter:
@@ -26,18 +28,31 @@ class T3Adapter:
                 process = await asyncio.create_subprocess_exec(
                     self.executable, "thread", verb, "--json", *base_dir, *arguments,
                     stdin=asyncio.subprocess.PIPE if message is not None else asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                 if message is not None:
                     process.stdin.write(message.encode())
                     await process.stdin.drain()
                     process.stdin.close()
                 output = bytearray()
-                while chunk := await process.stdout.read(65536):
-                    output.extend(chunk)
-                    if len(output) > MAX_CLI_BYTES:
-                        raise ValueError("T3 response too large")
+
+                async def read_output():
+                    while chunk := await process.stdout.read(65536):
+                        output.extend(chunk)
+                        if len(output) > MAX_CLI_BYTES:
+                            raise ValueError("T3 response too large")
+
+                async def read_errors():
+                    kept = bytearray()
+                    while chunk := await process.stderr.read(65536):
+                        kept.extend(chunk[:max(0, 65536 - len(kept))])
+                    return bytes(kept)
+
+                # Drain stderr concurrently so a chatty CLI cannot block on a full pipe.
+                _, errors = await asyncio.gather(read_output(), read_errors())
                 await process.wait()
                 if message is None and process.returncode:
+                    if GONE_MARKER in errors:
+                        raise HarnessError("t3_thread_gone")
                     raise ValueError("T3 read failed")
                 result = json.loads(output)
                 if not isinstance(result, list if verb == "list" else dict):
@@ -73,6 +88,19 @@ class T3Adapter:
 
     async def describe(self, session):
         return {"models": [], "deliveryModes": ["queue"]}
+
+    async def inspect(self, session):
+        """A settled, archived or deleted thread has ended; CLI failures are unknown."""
+        try:
+            data = await self.call("show", "--messages", "0", "--", session["harness_session_id"])
+        except HarnessError as error:
+            if str(error) == "t3_thread_gone":
+                return {"alive": False}
+            raise
+        thread = data.get("thread", {})
+        if thread.get("threadId") != session["harness_session_id"]:
+            return {"alive": None}
+        return {"alive": not (thread.get("archived") or thread.get("settled")), "model": thread.get("model")}
 
     async def submit(self, session, request, emit, is_current, acknowledged):
         validate_queue_options(request)
@@ -134,11 +162,13 @@ class T3Adapter:
         if session.get("mcp", {}).get("ready"):
             return session["mcp"]
         command, *args = server_command(home, "t3")
-        return {"ready": False, "state": "verify_in_thread",
+        return {"ready": False, "state": "verify_in_thread", "server_name": T3_SERVER_NAME,
                 "server_config": {"command": command, "args": args},
-                "hint": "Add the Swarm stdio server in T3 Settings → MCP servers (or t3_mcp_server_update), "
-                        "then call swarm_status in this thread. If the tools or thread identity are missing, "
-                        "restart the provider session for this same T3 thread and verify again."}
+                "hint": f"Add the Swarm stdio server as '{T3_SERVER_NAME}' in T3 Settings → MCP servers "
+                        "(or t3_mcp_server_update). Not 'swarm': that name collides with the Codex config "
+                        "entry on Codex threads. Then call swarm_status in this thread. If the tools or "
+                        "thread identity are missing, restart the provider session for this same T3 thread "
+                        "and verify again."}
 
     async def close(self):
         for task in list(self.workers):

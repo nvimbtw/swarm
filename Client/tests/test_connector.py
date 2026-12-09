@@ -17,7 +17,7 @@ import aiohttp
 from swarm_client.claude import session_hook
 from swarm_client.cli import rpc
 from swarm_client.harness import IDENTITY_ENV
-from swarm_client.storage import backend_origin
+from swarm_client.storage import backend_origin, stable_session_id
 from swarm_client.backend import BackendError, BackendLink
 from swarm_client.service import Connector
 from swarm_client.workspace_tools import WORKSPACE_TOOLS
@@ -170,6 +170,113 @@ class SessionToolRequestTests(unittest.IsolatedAsyncioTestCase):
             await connector.dispatch({"operation": "mcp-status", "auto": True, "harness_session_id": "native"})
 
 
+class StableSessionIdTests(unittest.IsolatedAsyncioTestCase):
+    def storage(self, owner="owner"):
+        return SimpleNamespace(config={"machine_id": "machine"},
+                               credentials={"https://swarm.example": {"ownerId": owner}})
+
+    @staticmethod
+    def link():
+        return SimpleNamespace(origin="https://swarm.example", sessions={}, lock=asyncio.Lock(),
+                               state="disconnected", ws=None)
+
+    @staticmethod
+    def connect(connector, link, native="thread-1", **extra):
+        return connector.connect_session(link, {"workspace": "/project", "project": "swarm", "name": "Swarm-t3",
+            "harness": "t3", "mode": "solo", "harness_session_id": native, "control": False, **extra})
+
+    def test_id_is_derived_from_conversation_identity_and_scoped(self):
+        base = ("machine", "owner", "https://swarm.example", "t3", "thread-1")
+        first = stable_session_id(*base)
+        self.assertEqual(first, stable_session_id(*base))
+        self.assertEqual(str(uuid.UUID(first)), first)
+        for index, other in enumerate(["other-machine", "other-owner", "https://other.example", "codex", "thread-2"]):
+            changed = list(base)
+            changed[index] = other
+            self.assertNotEqual(first, stable_session_id(*changed))
+
+    async def test_reconnect_and_connector_restart_keep_the_session_id(self):
+        storage = self.storage()
+        link = self.link()
+        first = (await self.connect(Connector(storage, None), link))["session"]["registration"]["sessionId"]
+        again = (await self.connect(Connector(storage, None), link))["session"]["registration"]["sessionId"]
+        self.assertEqual(first, again)
+        self.assertEqual(len(link.sessions), 1)
+        # A restarted connector has no memory of the conversation, yet derives the same ID.
+        restarted = (await self.connect(Connector(storage, None), self.link()))["session"]
+        self.assertEqual(restarted["registration"]["sessionId"], first)
+        other = (await self.connect(Connector(storage, None), link, native="thread-2"))["session"]
+        self.assertNotEqual(other["registration"]["sessionId"], first)
+
+    async def test_same_conversation_in_another_project_updates_one_registration(self):
+        connector, link = Connector(self.storage(), None), self.link()
+        first = (await self.connect(connector, link))["session"]
+        moved = (await self.connect(connector, link, project="other", workspace="/other", name="Other-t3"))["session"]
+        self.assertIs(first, moved)
+        self.assertEqual(len(link.sessions), 1)
+        self.assertEqual((moved["workspace"], moved["registration"]["projectId"], moved["registration"]["name"]),
+                         ("/other", "other", "Other-t3"))
+
+    async def test_without_a_conversation_id_each_registration_is_separate(self):
+        connector, link = Connector(self.storage(), None), self.link()
+        first = (await self.connect(connector, link, native=None))["session"]
+        second = (await self.connect(connector, link, native=None))["session"]
+        self.assertNotEqual(first["registration"]["sessionId"], second["registration"]["sessionId"])
+
+
+class LivenessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ended_conversations_are_unregistered_and_models_refreshed(self):
+        class Adapter:
+            def __init__(self): self.states = {}
+            async def inspect(self, session): return self.states[session["harness_session_id"]]
+        adapter = Adapter()
+        connector = Connector(None, None)
+        connector.adapters = {"key": adapter}
+        link = SimpleNamespace(sessions={}, lock=asyncio.Lock(), state="connected", ws=None,
+                               request=AsyncMock(return_value={}), register=AsyncMock())
+        connector.links = {"origin": link}
+        def add(native, control_requested=True):
+            link.sessions[native] = {"registration": {"sessionId": native, "harness": "t3", "model": "old"},
+                                     "harness_session_id": native, "adapter_key": "key",
+                                     "control_requested": control_requested, "state": "registered"}
+        for native in ("ended", "live", "unknown", "manual"):
+            add(native, control_requested=native != "manual")
+        adapter.states = {"ended": {"alive": False}, "live": {"alive": True, "model": "claude-opus-5-5"},
+                          "unknown": {"alive": None}, "manual": {"alive": False}}
+        await connector.check_liveness()
+        self.assertEqual(set(link.sessions), {"live", "unknown", "manual"})
+        link.request.assert_awaited_once_with("session.unregister", {"sessionId": "ended"})
+        self.assertEqual(link.sessions["live"]["registration"]["model"], "claude-opus-5-5")
+        link.register.assert_awaited_once_with(link.sessions["live"])
+        # An adapter that fails is "unknown", never a reason to drop the session.
+        adapter.states = {}
+        await connector.check_liveness()
+        self.assertEqual(set(link.sessions), {"live", "unknown", "manual"})
+
+    async def test_t3_inspect_distinguishes_ended_threads_from_cli_failures(self):
+        from swarm_client.t3 import T3Adapter
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / "t3"
+            executable.write_text(f"#!{sys.executable}\n" +
+                                  (Path(__file__).parent / "fixtures/t3_cli.py").read_text())
+            executable.chmod(0o700)
+            state = root / "t3_state.json"
+            session = {"harness_session_id": "thread:1", "workspace": directory}
+            adapter = T3Adapter(str(executable), None)
+            def configure(**extra):
+                state.write_text(json.dumps({"id": "thread:1", "workspace": directory, **extra}))
+            configure(model="gpt-6.2-sol")
+            self.assertEqual(await adapter.inspect(session), {"alive": True, "model": "gpt-6.2-sol"})
+            for flag in ("settled", "archived"):
+                configure(**{flag: True})
+                self.assertFalse((await adapter.inspect(session))["alive"])
+            configure(gone=True)
+            self.assertEqual(await adapter.inspect(session), {"alive": False})
+            state.write_text("not json")  # The CLI crashes: unknown, not ended.
+            self.assertEqual(await Connector.inspect(adapter, session), {"alive": None})
+
+
 @unittest.skipUnless(FIXTURE.exists(), "Build Backend/Swarm.Server.Tests first")
 class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -181,13 +288,16 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.origin.startswith("http://127.0.0.1:"), self.origin)
         self.daemon = await CodexDaemon(Path(self.temp.name)).start()
         self.environment = {key: value for key, value in os.environ.items() if key not in IDENTITY_ENV.values()}
-        environment = {**self.environment, "CODEX_HOME": self.temp.name}
+        await self.start_service()
+        self.http = aiohttp.ClientSession()
+
+    async def start_service(self):
+        environment = {**self.environment, "CODEX_HOME": self.temp.name, "SWARM_LIVENESS_SECONDS": "0.3"}
         self.service = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "swarm_client.cli", "--home", str(self.home), "serve",
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
         ready = await asyncio.wait_for(self.service.stdout.readline(), 10)
         self.assertEqual(json.loads(ready)["status"], "listening")
-        self.http = aiohttp.ClientSession()
 
     async def asyncTearDown(self):
         await self.http.close()
@@ -407,7 +517,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         executable.write_text(f"#!{sys.executable}\n" + fixture)
         executable.chmod(0o700)
         state = workspace / "t3_state.json"
-        state.write_text(json.dumps({"id": thread_id, "workspace": str(workspace)}))
+        state.write_text(json.dumps({"id": thread_id, "workspace": str(workspace), "model": "claude-opus-5-5"}))
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "swarm_client.cli", "--home", str(self.home),
             "connect", "--backend", self.origin, "--project", "swarm", "--workspace", str(workspace),
@@ -449,6 +559,149 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             if expected == "completed":
                 self.assertIn("T3 final answer", event["output"])
         self.assertEqual(len(state.with_suffix(".sent").read_text().splitlines()), 3)
+
+        # The picker metadata carries the thread's model, and reconnecting keeps the session ID.
+        self.assertEqual(session["model"], "claude-opus-5-5")
+        again = await self.call("connect", name="Swarm-t3", project="swarm", harness="t3", control=True,
+            mode="solo", workspace=str(workspace), harness_session_id=thread_id, t3_cli=str(executable))
+        self.assertEqual(again["session"]["registration"]["sessionId"], session_id)
+        remote = await self.call("sessions")
+        self.assertEqual([(s["sessionId"], s["model"]) for s in remote["payload"]], [(session_id, "claude-opus-5-5")])
+        # Settling the T3 thread ends the conversation: it leaves the backend (and Discord pickers).
+        state.write_text(json.dumps({"id": thread_id, "workspace": str(workspace), "settled": True}))
+        await self.eventually(lambda data: not data["backends"][0]["sessions"])
+        self.assertEqual((await self.call("sessions"))["payload"], [])
+        status, gone = await self.submit_harness_prompt(session_id, "after settle")
+        self.assertEqual((status, gone["error"]), (400, "session_unavailable_or_not_allowed"))
+
+    async def test_connector_restart_keeps_the_conversation_session_id(self):
+        await self.pair()
+        connect = dict(name="agent", project="swarm", harness="codex", mode="solo",
+                       workspace="/project/0", harness_session_id="thread-restart")
+        before = (await self.call("connect", **connect))["session"]["registration"]["sessionId"]
+        await self.eventually(lambda s: s["backends"][0]["sessions"][0]["state"] == "registered")
+        self.service.terminate()
+        await self.service.wait()
+        self.assertNotIn("Traceback", (await self.service.stderr.read()).decode())
+        await self.start_service()
+        after = (await self.call("connect", **connect))["session"]["registration"]["sessionId"]
+        self.assertEqual(after, before)
+        await self.eventually(lambda s: s["backends"][0]["sessions"][0]["state"] == "registered")
+        remote = await self.call("sessions")
+        self.assertEqual([s["sessionId"] for s in remote["payload"]], [before])
+
+    async def connect_t3(self, threads=None):
+        workspace = Path(self.temp.name)
+        thread_id = "thread:project:" + str(uuid.uuid4())
+        executable = workspace / "t3"
+        fixture = (Path(__file__).parent / "fixtures/t3_cli.py").read_text()
+        executable.write_text(f"#!{sys.executable}\n" + fixture)
+        executable.chmod(0o700)
+        state = workspace / "t3_state.json"
+        state.write_text(json.dumps({"id": thread_id, "workspace": str(workspace),
+                                     "threads": (threads or (lambda parent: {}))(thread_id)}))
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "swarm_client.cli", "--home", str(self.home),
+            "connect", "--backend", self.origin, "--project", "swarm", "--workspace", str(workspace),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.environment, "T3CODE_THREAD_ID": thread_id, "T3CODE_CLI_PATH": str(executable)})
+        output, error = await process.communicate()
+        self.assertFalse(error, error.decode())
+        attachment = json.loads(output)
+        self.assertEqual(attachment["session"]["registration"]["harness"], "t3")
+        return thread_id, attachment, state
+
+    async def mcp_tool(self, command, env, tool):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        environment = {key: value for key, value in self.environment.items() if key != "T3CODE_THREAD_ID"}
+        params = StdioServerParameters(command=command[0], args=command[1:], env={**environment, **env})
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                result = await client.call_tool(tool)
+                return result.isError, result.content[0].text
+
+    async def test_t3_subagent_threads_act_as_their_connected_parent(self):
+        await self.pair()
+        deep = ["deep-" + str(i) for i in range(5)]
+        thread_id, attachment, state = await self.connect_t3(lambda parent: {
+            # A delegate that already settled still belongs to the live parent.
+            "child": {"parent": parent, "relationship": "subagent", "settled": True},
+            "grandchild": {"parent": "child", "relationship": "subagent"},
+            "handoff": {"parent": parent, "relationship": None},
+            **{name: {"parent": deep[i - 1] if i else parent, "relationship": "subagent"}
+               for i, name in enumerate(deep)},
+        })
+        self.assertEqual(attachment["mcp"]["server_name"], "swarm-t3")
+        session_id = attachment["session"]["registration"]["sessionId"]
+        config = attachment["mcp"]["server_config"]
+        command = [config["command"], *config["args"]]
+
+        for child in ("child", "grandchild"):
+            failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": child}, "swarm_status")
+            self.assertFalse(failed, text)
+            status = json.loads(text)
+            self.assertEqual(status["session"]["sessionId"], session_id)
+            self.assertEqual(status["via_subagent_thread"], child)
+        failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": "grandchild"}, "swarm_disconnect")
+        self.assertTrue(failed)
+        self.assertIn("disconnect_from_subagent_not_allowed", text)
+        # A subagent's status call must not mark the parent's own MCP as verified.
+        self.assertFalse((await self.call("status"))["backends"][0]["sessions"][0]["mcp"]["ready"])
+        # Liveness (every 0.3 s here) inspects only the parent's own thread, so a settled
+        # subagent never unregisters it, and the subagent keeps the parent's stable ID.
+        await asyncio.sleep(1.5)
+        sessions = (await self.call("status"))["backends"][0]["sessions"]
+        self.assertEqual([s["registration"]["sessionId"] for s in sessions], [session_id])
+        self.assertEqual((await self.call("sessions"))["payload"][0]["sessionId"], session_id)
+        failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": "child"}, "swarm_status")
+        self.assertFalse(failed, text)
+        self.assertEqual(json.loads(text)["session"]["sessionId"], session_id)
+
+        # Only subagent links count, and the walk stops after four levels.
+        for unrelated in ("handoff", deep[-1], "unknown-thread"):
+            failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": unrelated}, "swarm_status")
+            self.assertTrue(failed)
+            self.assertIn("mcp_session_missing_or_ambiguous", text)
+        failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": deep[3]}, "swarm_status")
+        self.assertFalse(failed, text)
+
+        # Parent links are cached, but registration is checked live on every call.
+        shown = state.with_suffix(".shown").read_text().splitlines().count("child")
+        failed, _ = await self.mcp_tool(command, {"T3CODE_THREAD_ID": "child"}, "swarm_status")
+        self.assertFalse(failed)
+        self.assertEqual(state.with_suffix(".shown").read_text().splitlines().count("child"), shown)
+        self.assertEqual((await self.call("disconnect", session_id=session_id))["status"], "disconnected")
+        failed, text = await self.mcp_tool(command, {"T3CODE_THREAD_ID": "child"}, "swarm_status")
+        self.assertTrue(failed)
+        self.assertIn("mcp_session_missing_or_ambiguous", text)
+
+    async def test_t3_thread_identity_takes_precedence_in_every_automatic_mcp_mode(self):
+        from swarm_client.mcp_setup import server_command
+
+        await self.pair()
+        thread_id, attachment, _ = await self.connect_t3()
+        session_id = attachment["session"]["registration"]["sessionId"]
+        # A T3 thread switched to Codex reaches Swarm through the Codex config entry (--auto),
+        # which also sees a native Codex ID. The T3 thread ID wins.
+        codex = server_command(self.home, "codex")
+        failed, text = await self.mcp_tool(codex, {"T3CODE_THREAD_ID": thread_id,
+                                                   "CODEX_THREAD_ID": str(uuid.uuid4())}, "swarm_status")
+        self.assertFalse(failed, text)
+        self.assertEqual(json.loads(text)["session"]["sessionId"], session_id)
+        claude = server_command(self.home, "claude")
+        failed, text = await self.mcp_tool(claude, {"T3CODE_THREAD_ID": thread_id,
+                                                    "CLAUDE_CODE_SESSION_ID": str(uuid.uuid4())}, "swarm_status")
+        self.assertFalse(failed, text)
+        self.assertEqual(json.loads(text)["session"]["sessionId"], session_id)
+
+        # T3 can drop the ID for its own stdio servers on Codex: stay up and fail per call.
+        t3 = server_command(self.home, "t3")
+        failed, text = await self.mcp_tool(t3, {}, "swarm_status")
+        self.assertTrue(failed)
+        self.assertIn("t3_thread_identity_missing", text)
 
     async def test_claude_channel_round_trip_claims_one_exact_live_conversation(self):
         await self.pair()
@@ -658,9 +911,12 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await mcp.initialize()
                 tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
                 react = "discord_react_to_message"
-                self.assertEqual(set(tools), {"swarm_status", "discord_get_channel", "discord_read_messages",
-                    "discord_send_message", "discord_list_emojis", react} | WORKSPACE_TOOLS)
+                self.assertEqual(set(tools), {"swarm_status", "swarm_disconnect", "discord_get_channel",
+                    "discord_read_messages", "discord_send_message", "discord_list_emojis", react}
+                    | WORKSPACE_TOOLS)
                 self.assertTrue(tools[react].annotations.idempotentHint)
+                self.assertTrue(tools["swarm_disconnect"].annotations.destructiveHint)
+                self.assertFalse(tools["swarm_disconnect"].annotations.readOnlyHint)
 
                 async def tool(name, **arguments):
                     result = await mcp.call_tool(name, arguments)

@@ -68,8 +68,9 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
     private async Task<JsonElement> ExchangeAsync(string senderId, Guid sessionId, string type,
         AgentRequest? request, AgentDestination destination, CancellationToken ct)
     {
-        var session = registry.FindAvailable(senderId, sessionId)
-            ?? throw new AgentRequestException("session_unavailable_or_not_allowed");
+        var access = await registry.CheckAccessAsync(senderId, sessionId, ct);
+        if (!access.Allowed) throw new AgentRequestException(access.Code);
+        var session = access.Session!;
         if (!_connections.TryGetValue(session.ConnectionId, out var transport) || !transport.Authenticated())
             throw new AgentRequestException("session_offline");
 

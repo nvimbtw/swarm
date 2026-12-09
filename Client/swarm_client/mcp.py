@@ -27,14 +27,18 @@ def create_server(home, backend, *, session_id=None, harness_session_id=None, wo
         raise ValueError("--auto cannot be combined with an explicit backend or session binding.")
     home = Path(home).expanduser().resolve()
     workspace = Path(workspace or Path.cwd()).expanduser().resolve()
+    if (auto or auto_harness) and os.environ.get(IDENTITY_ENV["t3"], "").strip():
+        # Inside T3 the T3 thread is the identity for every provider, matching connect's
+        # detection. A T3 thread switched to Codex can reach us through the Codex config entry.
+        auto, auto_harness = False, "t3"
     if auto_harness:
-        harness_session_id = os.environ.get(IDENTITY_ENV[auto_harness])
-        if not harness_session_id:
+        harness_session_id = os.environ.get(IDENTITY_ENV[auto_harness], "").strip() or None
+        if not harness_session_id and auto_harness != "t3":
             raise ValueError(f"MCP requires {IDENTITY_ENV[auto_harness]} from the harness.")
     if not auto and not auto_harness:
         backend = backend_origin(backend or project_settings(workspace).get("backend", ""))
         harness_session_id = harness_session_id or os.environ.get("CODEX_THREAD_ID")
-    if not auto and not session_id and not harness_session_id:
+    if not auto and not auto_harness and not session_id and not harness_session_id:
         raise ValueError("MCP requires --session or the current --harness-session-id / CODEX_THREAD_ID.")
     binding = {"backend": backend, "session_id": session_id,
                "harness_session_id": harness_session_id, "workspace": str(workspace)}
@@ -58,6 +62,10 @@ def create_server(home, backend, *, session_id=None, harness_session_id=None, wo
 
     async def call(kind, ctx, **arguments):
         selected = binding
+        if auto_harness == "t3" and not harness_session_id:
+            # T3 does not always pass the thread ID to user stdio servers on Codex. Stay up so
+            # the error is visible per call instead of silently losing every tool.
+            raise ToolError("t3_thread_identity_missing")
         if auto:
             # Codex injects _meta.threadId on each call. Never use a shared
             # daemon's environment, workspace, or "last connected" session.
