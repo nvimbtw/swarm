@@ -15,7 +15,7 @@ from .claude import Channel, ClaudeAdapter, identity_file
 from .codex import CodexAdapter
 from .codex_rpc import CodexRpc
 from .harness import HarnessAdapter, HarnessError
-from .mcp_setup import SERVER_NAME, TOOLS, registration_command
+from .mcp_setup import SERVER_NAME, T3_SERVER_NAME, TOOLS, registration_command
 from .t3 import T3Adapter
 from .protocol import MAX_SESSIONS
 from .storage import Storage, backend_origin, read_json, stable_session_id, write_json
@@ -27,6 +27,7 @@ else:
     import fcntl
 
 MAX_LOCAL_REQUEST_BYTES = 128 * 1024
+T3_SUBAGENT_DEPTH = 4
 
 
 class Connector:
@@ -35,6 +36,7 @@ class Connector:
         self.links = {}
         self.pairings = {}
         self.adapters: dict[object, HarnessAdapter] = {}
+        self.t3_parents = {}
         self.liveness_seconds = float(os.environ.get("SWARM_LIVENESS_SECONDS", "30"))
 
     async def post(self, origin, path, payload):
@@ -63,12 +65,16 @@ class Connector:
                     identity = {}
                 if identity.get("session_id") != native_id:
                     raise BackendError("claude_live_session_identity_unavailable")
-            matches = [(link, session) for link in self.links.values() for session in link.sessions.values()
-                       if session.get("harness_session_id") == native_id and
-                       session["registration"]["harness"] == harness]
+            matches = self.native_matches(harness, native_id)
+            via_subagent = None
+            if not matches and harness == "t3":
+                matches = await self.t3_ancestor_matches(native_id)
+                via_subagent = native_id
             if len(matches) != 1:
                 raise BackendError("mcp_session_missing_or_ambiguous")
             link, session = matches[0]
+            if via_subagent and operation == "disconnect":
+                raise BackendError("disconnect_from_subagent_not_allowed")
             if harness == "claude" and identity.get("workspace") != session["workspace"]:
                 raise BackendError("claude_workspace_mismatch")
             if harness == "claude":
@@ -83,7 +89,9 @@ class Connector:
                            "session_id": session["registration"]["sessionId"]}
             else:
                 result = await self.session_tool(link, {**request, "session_id": session["registration"]["sessionId"]})
-                if operation == "mcp-status" and harness in {"claude", "t3"} and link.state == "connected":
+                if via_subagent and operation == "mcp-status":
+                    result = {**result, "via_subagent_thread": via_subagent}
+                elif operation == "mcp-status" and harness in {"claude", "t3"} and link.state == "connected":
                     self.mark_mcp_ready(session)
                 return result
         origin = backend_origin(request["backend"])
@@ -131,13 +139,65 @@ class Connector:
             return await self.session_tool(link, request)
         raise ValueError("Unknown operation")
 
+    def native_matches(self, harness, native_id):
+        return [(link, session) for link in self.links.values() for session in link.sessions.values()
+                if session.get("harness_session_id") == native_id and
+                session["registration"]["harness"] == harness]
+
+    async def t3_ancestor_matches(self, thread_id):
+        """Resolve a T3 subagent thread to the one registered session of its nearest connected ancestor.
+
+        Only the immutable parent links are cached; every step is matched against the live
+        registry, so a child never outlives its ancestor's registration.
+        """
+        adapters = {session["adapter_key"] for link in self.links.values() for session in link.sessions.values()
+                    if session["registration"]["harness"] == "t3" and session.get("adapter_key") in self.adapters}
+        found = set()
+        for key in adapters:
+            current = thread_id
+            for _ in range(T3_SUBAGENT_DEPTH):
+                try:
+                    current = await self.t3_parent(key, current)
+                except HarnessError:
+                    current = None
+                if current is None:
+                    break
+                matches = [(link, session) for link, session in self.native_matches("t3", current)
+                           if session.get("adapter_key") == key]
+                if matches:
+                    found.update((link.origin, session["registration"]["sessionId"]) for link, session in matches)
+                    break
+        if len(found) > 1:
+            raise BackendError("mcp_session_missing_or_ambiguous")
+        if not found:
+            return []
+        origin, session_id = found.pop()
+        link = self.links.get(origin)
+        session = link.sessions.get(session_id) if link else None
+        return [(link, session)] if session else []
+
+    async def t3_parent(self, key, thread_id):
+        cache = self.t3_parents.setdefault(key, {})
+        if thread_id not in cache:
+            data = await self.adapters[key].call("show", "--messages", "0", "--", thread_id)
+            thread = data.get("thread") or {}
+            if thread.get("threadId") != thread_id:
+                raise HarnessError("t3_thread_unavailable")
+            parent = thread.get("parentThreadId")
+            subagent = thread.get("relationshipToParent") == "subagent"
+            if len(cache) >= 512:
+                cache.clear()
+            cache[thread_id] = parent if subagent and isinstance(parent, str) and parent else None
+        return cache[thread_id]
+
     @staticmethod
     def mark_mcp_ready(session):
         claude = session["registration"]["harness"] == "claude"
         guidance = session.get("mcp", {}) if claude else {}
         tools = TOOLS | {"swarm_channel_reply"} if claude else TOOLS
+        server = T3_SERVER_NAME if session["registration"]["harness"] == "t3" else SERVER_NAME
         session["mcp"] = {**guidance, "ready": True, "state": "enabled",
-                          "server": SERVER_NAME, "tools": sorted(tools)}
+                          "server": server, "tools": sorted(tools)}
 
     async def claude_channel(self, link, session, request):
         if (session["registration"]["harness"] != "claude" or
