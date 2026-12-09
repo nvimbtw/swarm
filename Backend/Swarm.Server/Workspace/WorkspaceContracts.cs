@@ -52,7 +52,7 @@ public sealed class WorkspaceService(SessionRegistry sessions, IWorkspaceReposit
         var parts = kind.Split('.');
         bool document = parts is ["workspace", "document", "create" or "get" or "update" or "delete" or "list"];
         // Jira deletes are permanent, so there are no initiative/work-item delete operations.
-        bool tracked = parts is ["workspace", "initiative" or "work_item", "create" or "get" or "update" or "list"];
+        bool tracked = parts is ["workspace", "initiative" or "work_item", "create" or "get" or "update" or "list" or "thread"];
         if (!document && !tracked) throw new WorkspaceException("unknown_workspace_operation");
         var session = sessions.FindConnected(connectionId, request.SessionId)
             ?? throw new WorkspaceException("session_unavailable_or_not_allowed");

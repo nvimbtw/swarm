@@ -1,8 +1,10 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Swarm.Server.Classi;
 using Swarm.Server.Db;
+using Swarm.Server.Issues;
 using Swarm.Server.Workspace;
 
 namespace Swarm.Server.Jira;
@@ -12,7 +14,7 @@ public sealed record JiraParent(string Key, string? Summary, string? Type);
 public sealed record JiraItem(string Key, string Summary, string Type, string Status, string StatusCategory,
     IReadOnlyList<string> Labels, string? Priority, JiraParent? Parent, string? Assignee,
     string? Created, string? Updated, string Url, string? DescriptionMarkdown = null,
-    bool? DescriptionTruncated = null);
+    bool? DescriptionTruncated = null, [property: JsonIgnore] string? JiraId = null);
 
 public sealed record JiraPage(IReadOnlyList<JiraItem> Items, string? NextPageToken);
 
@@ -20,8 +22,11 @@ public sealed record JiraPage(IReadOnlyList<JiraItem> Items, string? NextPageTok
 /// Maps the initiative/work-item tools onto the Swarm project's Jira project: initiatives are Epics,
 /// work items are any other issue type (default Task), statuses are the project's workflow statuses.
 /// Access is the same as for documents: the session's owner must be an active project member.
+/// After every successful write the issue's Discord embed (if it has a thread) is refreshed; a Discord
+/// failure there is logged by <see cref="IssueThreadService"/> and never fails the Jira write.
 /// </summary>
-public sealed partial class JiraTracker(DatabaseService database, JiraClient jira) : IIssueTracker
+public sealed partial class JiraTracker(DatabaseService database, JiraClient jira, IssueThreadService? threads = null)
+    : IIssueTracker
 {
     public const int MaxDescription = 8000;
     private const string DefaultWorkItemType = "Task";
@@ -31,25 +36,39 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
     {
         bool initiative = entity == "initiative";
         Validate(initiative, action, request);
-        string project = await ResolveProjectAsync(session, ct);
-        return action switch
+        var (projectId, project) = await ResolveProjectAsync(session, ct);
+        switch (action)
         {
-            "create" => new { item = await CreateAsync(project, initiative, request, ct) },
-            "get" => new { item = await GetAsync(project, initiative, request.Key!, ct) },
-            "update" => new { item = await UpdateAsync(project, initiative, request, ct) },
-            "list" => await ListAsync(project, initiative, request, ct),
-            _ => throw new WorkspaceException("unknown_workspace_operation")
-        };
+            case "get": return new { item = await GetAsync(project, initiative, request.Key!, ct) };
+            case "list": return await ListAsync(project, initiative, request, ct);
+            case "thread": return await ThreadAsync(projectId, project, initiative, request.Key!, ct);
+            case "create" or "update":
+                var item = action == "create"
+                    ? await CreateAsync(project, initiative, request, ct)
+                    : await UpdateAsync(project, initiative, request, ct);
+                if (threads is not null) await threads.AfterWriteAsync(projectId, item, ct);
+                return new { item };
+            default: throw new WorkspaceException("unknown_workspace_operation");
+        }
     }
 
-    private async Task<string> ResolveProjectAsync(RegisteredSession session, CancellationToken ct)
+    private async Task<object> ThreadAsync(long projectId, string project, bool initiative, string key,
+        CancellationToken ct)
+    {
+        if (threads is null) throw new WorkspaceException("discord_unavailable");
+        var item = ToItem(jira, await RequireIssueAsync(project, initiative, key, ct), full: false);
+        var thread = await threads.EnsureForumPostAsync(projectId, item, ct);
+        return new { item, thread };
+    }
+
+    private async Task<(long Id, string JiraProject)> ResolveProjectAsync(RegisteredSession session, CancellationToken ct)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
         // Project labels are preferences, never grants. Membership is provisioned by the server operator.
         using var access = connection.CreateCommand();
         access.CommandText = """
-            SELECT p.JiraProjectKey FROM Project p
+            SELECT p.JiraProjectKey, p.ID FROM Project p
             JOIN Member m ON m.ServerID=p.ServerID
             JOIN "User" u ON u.ID=m.UserID
             WHERE p.Key=$key AND u.DiscordUserID=$owner AND m.LeftAt IS NULL;
@@ -61,7 +80,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
         string? jiraProject = reader[0] as string;
         if (!jira.IsConfigured) throw new WorkspaceException("jira_not_configured");
         if (string.IsNullOrWhiteSpace(jiraProject)) throw new WorkspaceException("jira_project_not_configured");
-        return jiraProject;
+        return (reader.GetInt64(1), jiraProject);
     }
 
     private static void Validate(bool initiative, string action, WorkspaceRequest request)
@@ -73,7 +92,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
         Require(request.Id is null && request.Title is null && request.Markdown is null &&
             request.ExpectedVersion is null && request.AfterId == 0,
             "initiatives and work items use key, summary and description_markdown");
-        if (action is "get" or "update") Require(request.Key is not null && IssueKeyRegex().IsMatch(request.Key),
+        if (action is "get" or "update" or "thread") Require(request.Key is not null && IssueKeyRegex().IsMatch(request.Key),
             "key must be a Jira issue key such as PROJ-12");
         if (action == "create") Require(!string.IsNullOrWhiteSpace(request.Summary), "summary is required");
         Require(request.Summary is null || (!string.IsNullOrWhiteSpace(request.Summary) && request.Summary.Length <= 255),
@@ -96,6 +115,9 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
             Require(request.Type is null && request.InitiativeKey is null && !request.ClearInitiative,
                 "initiatives are Epics and have no type or parent initiative");
         if (action == "create") Require(request.Status is null, "new issues start in the workflow's initial status");
+        if (action == "thread") Require(request.Summary is null && request.DescriptionMarkdown is null &&
+            request.Labels is null && request.Priority is null && request.Type is null && request.Status is null &&
+            request.InitiativeKey is null && !request.ClearInitiative, "thread accepts only key");
         if (action != "list") Require(request.Query is null && request.PageToken is null && !request.OpenOnly,
             "query, page_token and open_only are list options");
         else Require(request.Key is null && request.Summary is null && request.DescriptionMarkdown is null &&
@@ -126,7 +148,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
     }
 
     private async Task<JiraItem> GetAsync(string project, bool initiative, string key, CancellationToken ct) =>
-        ToItem(await RequireIssueAsync(project, initiative, key, ct), full: true);
+        ToItem(jira, await RequireIssueAsync(project, initiative, key, ct), full: true);
 
     private async Task<JiraItem> UpdateAsync(string project, bool initiative, WorkspaceRequest request, CancellationToken ct)
     {
@@ -189,7 +211,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
         if (SearchText(request.Query) is { } text) clauses.Add($"summary ~ {Quote(text)}");
         string jql = string.Join(" AND ", clauses) + " ORDER BY created DESC";
         var page = await jira.SearchAsync(jql, request.Limit, request.PageToken, ct);
-        return new JiraPage(page.Issues.Select(issue => ToItem(issue, full: false)).ToList(), page.NextPageToken);
+        return new JiraPage(page.Issues.Select(issue => ToItem(jira, issue, full: false)).ToList(), page.NextPageToken);
     }
 
     private async Task<JsonElement> RequireIssueAsync(string project, bool initiative, string key, CancellationToken ct)
@@ -198,8 +220,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
         var issue = await jira.GetIssueAsync(key, ct);
         var fields = issue.GetProperty("fields");
         // A moved issue keeps redirecting from its old key; it must still be in this project.
-        if (!fields.TryGetProperty("project", out var owner) || JiraClient.Text(owner, "key") != project)
-            throw new WorkspaceException("item_not_found");
+        if (!InProject(issue, project)) throw new WorkspaceException("item_not_found");
         bool epic = IsEpic(fields);
         if (initiative && !epic)
             throw new WorkspaceException("not_an_initiative", $"{key} is not an Epic; use the work_item tools");
@@ -229,7 +250,12 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
                 $"'{name}' is not available in {project}; valid types: " + string.Join(", ", valid.Select(t => t.Name)));
     }
 
-    private JiraItem ToItem(JsonElement issue, bool full)
+    internal static bool InProject(JsonElement issue, string project) =>
+        issue.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Object &&
+        fields.TryGetProperty("project", out var owner) && JiraClient.Text(owner, "key") == project;
+
+    /// <summary>Maps a Jira REST issue (or a webhook's issue, which has the same shape) to the tool item.</summary>
+    internal static JiraItem ToItem(JiraClient jira, JsonElement issue, bool full)
     {
         var fields = issue.GetProperty("fields");
         string key = JiraClient.Text(issue, "key") ?? "";
@@ -267,7 +293,8 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
             Updated: JiraClient.Text(fields, "updated"),
             Url: jira.BrowseUrl(key),
             DescriptionMarkdown: description,
-            DescriptionTruncated: truncated);
+            DescriptionTruncated: truncated,
+            JiraId: JiraClient.Text(issue, "id"));
     }
 
     private static bool IsEpic(JsonElement fields)

@@ -2,7 +2,9 @@
 
 Initiatives and work items live in **Jira Cloud**. Each Swarm project maps to one Jira project on the single configured site: an initiative is an Epic in that project, a work item is any other issue (Bug, Story, Task…), and linking a work item to an initiative sets the Epic as its parent. Agents keep using the Swarm `initiative_*` and `work_item_*` MCP tools; the backend forwards them to Jira. Versioned **documents** stay in Swarm's SQLite database and are published to Discord as before.
 
-The old tracker tables (Initiative, WorkItem, WorkItemLink, WorkItemEvent and the WorkItemOverview view) still exist so existing databases keep starting, but nothing writes them any more. A later migration drops them.
+Every Jira issue, Epics included, has **at most one Discord thread**: normally a post in the project's `#jira` forum, or an existing thread linked with `/track`. The thread's embed is edited in place whenever the issue changes through Swarm or directly in Jira (see [Jira issue threads](#jira-issue-threads)).
+
+The old tracker tables (Initiative, WorkItem, WorkItemLink, WorkItemEvent and the WorkItemOverview view) are dropped at startup by `DatabaseMigration.DropLegacyTrackerAsync`, and fresh databases never create them. Thread rows they pointed at are kept, so Questions that reference those threads stay valid.
 
 ## Jira setup
 
@@ -16,13 +18,30 @@ JIRA_API_TOKEN=...   # https://id.atlassian.com/manage-profile/security/api-toke
 
 `Jira:BaseUrl`, `Jira:Email` and `Jira:ApiToken` in appsettings take precedence when set. The backend uses the Jira Cloud REST API v3 with basic authentication (email + API token), so issues are created and edited as that Atlassian account; it needs Browse, Create, Edit and Transition permissions in the mapped projects. If any value is missing the backend still starts, documents and Discord work normally, and the initiative/work-item tools return `jira_not_configured`.
 
-Then map each Swarm project to its Jira project key with `JiraProjectKey` in the project configuration (see below). The key is stored in `Project.JiraProjectKey`; projects without one return `jira_project_not_configured`. Like `RepositoryUrl`, omitting the setting later keeps the stored key.
+Then map each Swarm project to its Jira project key, either with `/setup-project jira-project:SWARM` in Discord or with `JiraProjectKey` in the project configuration (see below). The key is stored in `Project.JiraProjectKey`; projects without one return `jira_project_not_configured`. Like `RepositoryUrl`, omitting the setting later keeps the stored key.
+
+### Jira webhook (after the backend is reachable from the internet)
+
+Changes made directly in Jira reach Discord through a webhook. Nothing in Swarm registers it; a Jira administrator does, once the backend runs behind its tunnel:
+
+1. Generate a long random secret (for example `openssl rand -hex 32`) and set it on the backend as `JIRA_WEBHOOK_SECRET=...` in `.env` (or `Jira:WebhookSecret`). Restart the backend.
+2. In Jira: **Settings → System → WebHooks → Create a WebHook** (or `POST /rest/webhooks/1.0/webhook`).
+   - **URL:** `https://<your-tunnel-host>/api/jira/webhook`
+   - **Secret:** the same value as `JIRA_WEBHOOK_SECRET`. Jira then signs each delivery with `X-Hub-Signature: sha256=<HMAC-SHA256 of the body>`. Jira never shows the secret again; to rotate it, set a new one in both places.
+   - **Events:** Issue → *created*, *updated* and *deleted*. Nothing else is needed.
+   - **JQL filter (optional):** `project in (SWARM)` to limit deliveries to the mapped projects.
+   - Leave **Exclude body** unchecked: deletions are rendered from the delivered issue.
+3. Save. Changing an issue's summary in Jira should update its Discord embed within a few seconds.
+
+The endpoint accepts only a valid `X-Hub-Signature`. A missing or wrong signature gets **401**, and without `JIRA_WEBHOOK_SECRET` every request gets **503**. A secret in the URL is deliberately not supported, because URLs end up in proxy and tunnel logs. Verified deliveries are answered with 200 at once and applied by a background queue. Each one re-reads the issue from Jira, so Jira's retries and replayed deliveries are harmless. Only issues that have a Discord thread cause any Jira or Discord calls.
 
 ## Diagram coverage
 
 Before this change, eight of the nineteen tables in `Paperwork/Database.drawio.xml` existed: User, Member, Server, Machine, Harness, Session, WorkRequest, RequestEvent. MachineCredential is an additional authentication table.
 
-`WorkspaceSchema` adds all eleven missing tables: Project, Channel, Thread, Initiative, WorkItem, WorkItemLink, WorkItemEvent, Document, DocumentRevision, DocumentMessage, Question. Startup applies the additions transactionally and can run repeatedly against an existing database. It also adds the nullable `Project.JiraProjectKey` column to existing databases.
+`WorkspaceSchema` adds Project, Channel, Thread, Document, DocumentRevision, DocumentMessage, Question and IssueThread. Startup applies the additions transactionally and can run repeatedly against an existing database. It also adds the nullable `Project.JiraProjectKey` column to existing databases. The diagram's former Initiative, WorkItem, WorkItemLink and WorkItemEvent tables moved to Jira and are dropped.
+
+`IssueThread` links a Jira issue to its one thread: `(ProjectID, JiraIssueKey)` is the primary key, `ThreadID` is unique and references Thread, and the row stores the Jira issue id (so webhooks follow an issue whose key changed), the `EmbedMessageID` edited in place and `DeletedInJiraAt`. It is a separate table rather than columns on Thread because "one thread per issue per project" needs the project in the same row, and Thread only reaches a project through Channel. Thread stays a generic Discord thread record shared with Documents and Questions.
 
 Compatibility choices:
 
@@ -34,9 +53,9 @@ Compatibility choices:
 
 ## Discord integration points
 
-Document writes commit before Discord side effects. Documents have a nullable unique ThreadID reference. When the project's `docs` channel is mapped, the Discord publisher creates a thread, attaches it to the document and sends a create/update summary. Deletes archive the linked thread and mark the database mapping deleted. Initiative and work-item changes are not published to Discord (a later change adds one Discord thread per Jira issue). DocumentRevision.PublishState starts as `pending`; publishing sends versioned Markdown parts, records each DiscordMessage in DocumentMessage and then marks the revision published. Soft deletes preserve document revisions and work-item events for later archival.
+Document writes commit before Discord side effects. Documents have a nullable unique ThreadID reference. When the project's `docs` channel is mapped, the Discord publisher creates a thread, attaches it to the document and sends a create/update summary. Deletes archive the linked thread and mark the database mapping deleted. Jira issues are mirrored by one embed per issue thread, described below. DocumentRevision.PublishState starts as `pending`; publishing sends versioned Markdown parts, records each DiscordMessage in DocumentMessage and then marks the revision published. Soft deletes preserve document revisions for later archival.
 
-Use `/setup-project` to create and persist a category and the standard initiative, issue, feature, PR, docs and stats channels. Use `/clean-project` with the project key to delete the mapped channels followed by their category. It also clears the Discord IDs from project records and detaches tracked items from deleted threads while preserving their workspace history.
+Use `/setup-project` to create and persist a category with `#initiatives`, the `#jira` forum, `#prs`, `#docs` and `#stats`; its optional `jira-project` option saves the Jira project key. Use `/clean-project` with the project key to delete the mapped channels (the `#jira` forum and its posts included) followed by their category. It also clears the Discord IDs from project records, detaches documents from deleted threads and removes the issue-thread links, while preserving workspace history.
 
 ## Provision a project before using its tools
 
@@ -66,7 +85,7 @@ Every workspace call checks the attached session's paired owner against current 
 
 ## Jira tracker tools
 
-There are eight Jira-backed tools: create, get, update and list for initiatives and work items. There are no delete tools because Jira deletes are permanent; people delete issues in Jira. All of them address issues by Jira key (`SWARM-12`). A key from another Jira project, an issue moved out of the mapped project, or an unknown key returns `item_not_found`. An Epic used with a work-item tool returns `is_an_initiative`; a non-Epic used with an initiative tool returns `not_an_initiative`.
+There are ten Jira-backed tools: create, get, update, list and thread for initiatives and work items ([threads](#jira-issue-threads)). There are no delete tools because Jira deletes are permanent; people delete issues in Jira. All of them address issues by Jira key (`SWARM-12`). A key from another Jira project, an issue moved out of the mapped project, or an unknown key returns `item_not_found`. An Epic used with a work-item tool returns `is_an_initiative`; a non-Epic used with an initiative tool returns `not_an_initiative`.
 
 - **Create.** Initiatives use the project's Epic type (hierarchy level 1). Work items take `type`, any non-subtask, non-Epic type the project offers (`createmeta`), matched case-insensitively, default `Task`. An invalid type returns `invalid_issue_type: '<type>' is not available in SWARM; valid types: Task, Bug, Story`. `initiative_key` must be an Epic in the same project (`initiative_unavailable_in_project`). Labels and priority names pass through to Jira. New issues start in the workflow's initial status.
 - **Get** returns `key`, `summary`, `descriptionMarkdown`, `type`, `status`, `statusCategory` (To Do / In Progress / Done), `labels`, `priority`, `parent` (`key`, `summary`, `type`), `assignee` (display name), `created`, `updated` and the browse `url`. Descriptions longer than 8000 characters are cut so the reply fits the socket frame (`descriptionTruncated: true`).
@@ -75,7 +94,25 @@ There are eight Jira-backed tools: create, get, update and list for initiatives 
 
 Description Markdown is converted to and from Atlassian Document Format (`Jira/AdfMarkdown.cs`). Supported: paragraphs, headings, bullet and ordered lists (nested by indentation), fenced code blocks with language, block quotes, rules, hard line breaks, bold, italic, strikethrough, inline code and links. Markdown tables, images, HTML and reference links are sent as plain text. Jira-authored tables, panels, media, mentions, emoji, dates and smart links come back as readable approximations, and saving that Markdown again does not recreate those ADF nodes.
 
-Errors: `jira_not_configured`, `jira_project_not_configured`, `jira_project_not_found`, `jira_epic_type_unavailable`, `jira_unauthorized` (bad email/token), `jira_forbidden`, `jira_rejected_request` (Jira 400 with its field messages), `jira_rate_limited`, `jira_unavailable` (network, timeout or 5xx), `invalid_issue_type`, `invalid_status`, `initiative_unavailable_in_project`, `item_not_found` and `invalid_workspace_request`. A detail, when present, follows the code after `: `.
+Errors: `jira_forum_unavailable`, `discord_unavailable` (thread tools only), `jira_not_configured`, `jira_project_not_configured`, `jira_project_not_found`, `jira_epic_type_unavailable`, `jira_unauthorized` (bad email/token), `jira_forbidden`, `jira_rejected_request` (Jira 400 with its field messages), `jira_rate_limited`, `jira_unavailable` (network, timeout or 5xx), `invalid_issue_type`, `invalid_status`, `initiative_unavailable_in_project`, `item_not_found` and `invalid_workspace_request`. A detail, when present, follows the code after `: `.
+
+## Jira issue threads
+
+Each Jira issue has at most one Discord thread, enforced by `IssueThread` and by one lock around all thread work in `IssueThreadService`. There are three ways to get one:
+
+1. **Agent tools** `work_item_thread(key)` and `initiative_thread(key)` return the issue's thread, creating a post in the project's `#jira` forum when it has none. The result is the item plus `thread` (`key`, `threadId`, `guildId`, `url`, `created`, `forumPost`). The usual Epic / non-Epic checks apply. These tools take no channel: every new thread is a `#jira` forum post.
+2. **`/track KEY` in a normal channel** finds or creates the issue's thread and replies with its link.
+3. **`/track KEY` inside an existing thread** links that thread where it is. It posts the embed there and pins it when the bot may pin; the thread keeps its name and gets no tags, because it is not in the forum. If the issue already has a thread, `/track` replies with that link instead. A thread already tracking another issue is refused.
+
+The **embed** is the post's starter message (or the pinned message of a linked thread). It shows key and summary (linking to the issue in Jira), status, type, assignee, labels and parent epic, colored by status category. It is **edited in place** after every `initiative_*`/`work_item_*` create or update made through Swarm and after every Jira webhook. It is reposted only when its message was deleted. If the thread itself was deleted, the link is dropped and the next tool call or `/track` creates a new post. When an issue is deleted in Jira, its embed turns red and says so, and the thread stays.
+
+**Forum tags** follow the issue's Jira status and type (for example `In Progress` and `Bug`), so the forum filters like a board. Missing tags are created on demand, names are clipped to Discord's 20 characters, and at most 5 are applied. Discord allows 20 tags per forum; once it is full, new tags are skipped with a log warning and the post is still created. Updates replace the post's applied tags with the current status/type tags, and rename the post when the summary changes.
+
+**Discord failures never fail a Jira write.** If Discord is down after a create or update succeeded in Jira, the tool still returns the item; the error is logged and the next update or `/track` repairs the embed. This keeps agents from retrying and creating duplicate issues. `work_item_thread`/`initiative_thread` write nothing to Jira, so they do report `discord_unavailable`.
+
+**Who can use `/track`:** only active Members of the project's server, the same rule as the MCP tools. Others get a private "You're not an active member of project X". Projects created only through `/setup-project` have no Member rows until members are provisioned, a known gap in that command. The project is resolved from the key prefix: the project in this guild whose `JiraProjectKey` matches. When several projects share that Jira project, the one owning the channel wins; otherwise `/track` asks to be run in one of their channels. A thread in a channel no project registered yet gets a `Channel` row (type `text`) for that project.
+
+**Projects without a `#jira` forum** (created before this change) get one in their saved Discord category on first use. Without a saved category the tools return `jira_forum_unavailable` and `/track` asks to run `/setup-project` again.
 
 ## Document storage behavior
 
@@ -89,4 +126,4 @@ Writes are never replayed automatically. A lost response can mean the database o
 
 ## Verification
 
-Run `dotnet run --project Backend/Swarm.Server.Tests` for schema, startup idempotency, document CRUD, version conflicts, revisions, pagination, literal search and project authorization checks, plus the Jira client, ADF conversion and tool mapping. The tests use disposable SQLite files and an in-memory fake Jira (`FakeJira`, realistic REST v3 payloads); they never contact a real Jira site. Connector tests exercise all thirteen tools over stdio MCP and the shared authenticated WebSocket against the same fake.
+Run `dotnet run --project Backend/Swarm.Server.Tests` for schema, startup idempotency, document CRUD, version conflicts, revisions, pagination, literal search and project authorization checks, plus the Jira client, ADF conversion and tool mapping. The same run covers issue threads: forum posts, `/track`, in-place embed edits, tags and their limits, webhook signatures and deliveries, Jira deletion, Discord outages, the legacy-table migration and `/setup-project jira-project`. The tests use disposable SQLite files, an in-memory fake Jira (`FakeJira`, realistic REST v3 payloads) and an in-memory fake Discord (`FakeIssueDiscord`); they never contact a real Jira site or Discord. Connector tests exercise all fifteen tools over stdio MCP and the shared authenticated WebSocket against the same fakes.

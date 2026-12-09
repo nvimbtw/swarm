@@ -70,6 +70,22 @@ public static class DatabaseMigration
         await ExecuteAsync(connection, "PRAGMA foreign_keys=ON;");
     }
 
+    /// <summary>
+    /// The tracker moved to Jira, so the old tracker tables go. Children are dropped before parents so
+    /// SQLite's implicit DELETE never trips a foreign key. Thread rows they pointed at stay: Questions
+    /// may still reference them, and Documents never shared them.
+    /// </summary>
+    public static Task DropLegacyTrackerAsync(SqliteConnection connection, SqliteTransaction transaction) =>
+        DatabaseQueries.ExecuteAsync(connection, transaction, """
+            DROP VIEW IF EXISTS WorkItemOverview;
+            DROP INDEX IF EXISTS IX_WorkItem_Project;
+            DROP INDEX IF EXISTS IX_Initiative_Project;
+            DROP TABLE IF EXISTS WorkItemEvent;
+            DROP TABLE IF EXISTS WorkItemLink;
+            DROP TABLE IF EXISTS WorkItem;
+            DROP TABLE IF EXISTS Initiative;
+            """, default);
+
     private static async Task ExecuteAsync(SqliteConnection connection, string sql)
     {
         using var command = connection.CreateCommand();

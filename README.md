@@ -8,7 +8,7 @@ Swarm connects project conversations, issue and feature tracking, and agent sess
 
 This repository is the beginning of a modular rebuild of an earlier Python Discord bot and MCP server. The backend contains an ASP.NET Core Web API, Discord gateway and `/ping` command wiring, a basic WebSocket endpoint, connection diagnostics, and the generated weather example.
 
-The React/TypeScript dashboard has a live Overview page for connection diagnostics and an Admin design preview with fixture data. The Python connector now supports Discord pairing and authenticated multi-session registration, with SQLite-backed credentials, session records, and request history. Discord `/agent` can route prompts to controllable native Codex CLI sessions, with queue/inject delivery, model/reasoning options, Solo/Swarm access rules, and results returned to Discord. The local stdio MCP server now lets agents inspect Discord channels, read conversation history, and post channel or thread replies through the same authenticated WebSocket. Agents can also create, read, edit, list and search the project's Jira Epics (initiatives) and issues, and create, edit, delete and search versioned documents through MCP. The backend forwards issue tools to Jira Cloud; documents persist to SQLite and their revisions are published to mapped Discord threads when the workspace Discord integration is running. `/setup-project` provisions the project category and channels, while `/clean-project` deletes its mapped channels and category. Other harness adapters and the remaining dashboard integrations are not implemented yet. The architecture and workflows below describe the intended system. Native Codex uses its shared app-server daemon; other harness environments still need adapters.
+The React/TypeScript dashboard has a live Overview page for connection diagnostics and an Admin design preview with fixture data. The Python connector now supports Discord pairing and authenticated multi-session registration, with SQLite-backed credentials, session records, and request history. Discord `/agent` can route prompts to controllable native Codex CLI sessions, with queue/inject delivery, model/reasoning options, Solo/Swarm access rules, and results returned to Discord. The local stdio MCP server now lets agents inspect Discord channels, read conversation history, and post channel or thread replies through the same authenticated WebSocket. Agents can also create, read, edit, list and search the project's Jira Epics (initiatives) and issues, and create, edit, delete and search versioned documents through MCP. The backend forwards issue tools to Jira Cloud; documents persist to SQLite and their revisions are published to mapped Discord threads when the workspace Discord integration is running. Every Jira issue can have one Discord thread, a post in the project's `#jira` forum, whose embed and status/type tags follow Jira through tool writes and a signed Jira webhook. `/setup-project` provisions the project category and channels, while `/clean-project` deletes its mapped channels and category. Other harness adapters and the remaining dashboard integrations are not implemented yet. The architecture and workflows below describe the intended system. Native Codex uses its shared app-server daemon; other harness environments still need adapters.
 
 ## Local connector and connection skill
 
@@ -16,7 +16,21 @@ Use the [Swarm connection skill](skills/swarm-connect/SKILL.md) from the convers
 
 ## Agent workspace tools
 
-An initiative is a large parent goal (a Jira Epic); work items are the Jira issues under it or standalone. The MCP tools create, read, update and search them in the project's Jira, and support CRUD, title search, version checks, revisions and soft deletion for documents. These tools use the session's project and active server membership. The operator must [provision projects and members](Backend/docs/workspace.md#provision-a-project-before-using-its-tools) before use. No new Discord posting is performed by these operations; the [storage and handoff guide](Backend/docs/workspace.md) explains the remaining integration points and schema compatibility choices.
+An initiative is a large parent goal (a Jira Epic); work items are the Jira issues under it or standalone. The MCP tools create, read, update and search them in the project's Jira, and support CRUD, title search, version checks, revisions and soft deletion for documents. These tools use the session's project and active server membership. The operator must [provision projects and members](Backend/docs/workspace.md#provision-a-project-before-using-its-tools) before use. `work_item_thread`/`initiative_thread` open the issue's `#jira` forum post, and every write keeps its embed current; the [storage and handoff guide](Backend/docs/workspace.md) explains threads, the Jira webhook setup, the remaining integration points and schema compatibility choices.
+
+Discord commands:
+
+| Command | What it does |
+| --- | --- |
+| `/ping` | Checks that the bot is alive. |
+| `/swarm-pair`, `/swarm-disconnect` | Pair a local connector; disconnect one of your sessions. |
+| `/agent session prompt [model] [reasoning] [delivery]` | Sends a prompt to a connected harness session. |
+| `/work prompt` | Sends a prompt to your default worker for this channel/thread (or everywhere). |
+| `/setup-worker set\|show\|clear` | Chooses, shows or removes the default session `/work` uses. |
+| `/setup-project ProjectName [ProjectKey] [RepositoryUrl] [jira-project]` | Creates the project category with `#initiatives`, the `#jira` forum, `#prs`, `#docs` and `#stats`; `jira-project` links its Jira project (e.g. `SWARM`). |
+| `/clean-project ProjectKey` | Deletes the project's channels (forum included) and category. |
+| `/setup-roles` | Creates the default Swarm roles. |
+| `/track key` | In a channel: finds or creates the issue's `#jira` post and links it. Inside a thread: links that thread to the issue and pins its embed. Project members only. |
 
 ## Connection diagnostics
 
@@ -65,8 +79,7 @@ One Discord server can host several projects. Each project has a category contai
 Project
 ├── #ideas
 ├── #initiatives
-├── #issues
-├── #features
+├── #jira        (forum: one post per Jira issue, tagged by status and type)
 ├── #docs
 └── #prs
 ```

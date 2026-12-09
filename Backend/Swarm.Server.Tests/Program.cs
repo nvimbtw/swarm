@@ -24,6 +24,7 @@ if (args.Contains("--serve"))
     {
         ["Workspace:Projects:0:Key"] = "swarm", ["Workspace:Projects:0:GuildId"] = "1",
         ["Workspace:Projects:0:JiraProjectKey"] = FakeJira.Project,
+        ["Workspace:Projects:0:DiscordCategoryId"] = FakeIssueDiscord.Category.ToString(),
         ["Workspace:Projects:0:MemberDiscordIds:0"] = "discord-test-owner",
         // Connector tests prompt the owner's Swarm sessions as fellow project members.
         ["Workspace:Projects:0:MemberDiscordIds:1"] = "other-user",
@@ -35,9 +36,12 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<SessionRepository>();
     builder.Services.AddSingleton<WorkRequestRepository>();
     builder.Services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
-    // Initiatives and work items go to an in-memory fake Jira, never a real site.
+    // Initiatives and work items go to an in-memory fake Jira, and their threads to a fake Discord.
     var fakeJira = new FakeJira();
-    builder.Services.AddSingleton<IIssueTracker>(new Swarm.Server.Jira.JiraTracker(hostDatabase.Database, fakeJira.Client()));
+    var fakeJiraClient = fakeJira.Client();
+    var issueThreads = new Swarm.Server.Issues.IssueThreadService(hostDatabase.Database, fakeJiraClient,
+        new FakeIssueDiscord(), Microsoft.Extensions.Logging.Abstractions.NullLogger<Swarm.Server.Issues.IssueThreadService>.Instance);
+    builder.Services.AddSingleton<IIssueTracker>(new Swarm.Server.Jira.JiraTracker(hostDatabase.Database, fakeJiraClient, issueThreads));
     builder.Services.AddSingleton<WorkspaceService>();
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddSingleton<PairingService>();
@@ -104,6 +108,7 @@ Check(commandNames.Contains("agent"), "Agent command must be discoverable");
 Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be discoverable");
 Check(commandNames.Contains("work"), "Work command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
+Check(commandNames.Contains("track"), "Track command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -242,6 +247,7 @@ await JiraChecks.RunAsync();
 await SessionLifecycleChecks.RunAsync();
 await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
+await IssueThreadChecks.RunAsync(commands);
 
 sealed class TestClock : TimeProvider
 {

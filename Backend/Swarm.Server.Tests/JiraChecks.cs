@@ -341,9 +341,9 @@ static class JiraChecks
         Check((await Call("work_item", "get", new(session, Key: longKey))).GetProperty("item").GetProperty("descriptionTruncated").GetBoolean() == false,
             "An 8000 character description fits");
 
-        Check(await Scalar(database, "SELECT (SELECT COUNT(*) FROM Initiative) + (SELECT COUNT(*) FROM WorkItem) + " +
-            "(SELECT COUNT(*) FROM WorkItemEvent) + (SELECT COUNT(*) FROM WorkItemLink);") == 0,
-            "Nothing writes the legacy tracker tables");
+        Check(await Scalar(database, "SELECT COUNT(*) FROM sqlite_master WHERE name IN " +
+            "('Initiative','WorkItem','WorkItemEvent','WorkItemLink','WorkItemOverview');") == 0,
+            "The legacy tracker tables no longer exist");
         Check(fake.Requests.All(r => !r.Path.Contains("/rest/api/3/issue/") || r.Method != "DELETE"), "Jira issues are never deleted");
     }
 
