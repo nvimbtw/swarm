@@ -9,6 +9,9 @@ from .codex_rpc import CodexError
 from .workspace_tools import WORKSPACE_TOOLS
 
 SERVER_NAME = "swarm"
+# T3 also passes its own MCP servers to Codex threads. Reusing "swarm" there collides with the
+# Codex config entry and T3's thread ID override is then dropped at random.
+T3_SERVER_NAME = "swarm-t3"
 TOOLS = {"swarm_status", "swarm_disconnect", "discord_get_channel", "discord_read_messages", "discord_send_message",
          "discord_react_to_message", "discord_list_emojis"} | WORKSPACE_TOOLS
 
