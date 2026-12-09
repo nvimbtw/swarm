@@ -54,6 +54,56 @@ public sealed class SessionRepository(DatabaseService database)
         transaction.Commit();
     }
 
+    /// <summary>
+    /// Swarm-mode access for <paramref name="callerId"/> to a session owned by <paramref name="ownerId"/> under
+    /// <paramref name="projectKey"/>. Null means the project is not set up for this owner (no provisioned project,
+    /// or the owner is not an active member of its server), so the session falls back to owner-only.
+    /// Membership is read live, like workspace tools, so revoking a member takes effect immediately.
+    /// </summary>
+    public async Task<SwarmProjectAccess?> GetSwarmProjectAccessAsync(string projectKey, string ownerId,
+        string callerId, CancellationToken ct = default)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT p.Name, EXISTS(SELECT 1 FROM Member m JOIN "User" u ON u.ID=m.UserID
+                WHERE m.ServerID=p.ServerID AND u.DiscordUserID=$caller AND m.LeftAt IS NULL)
+            FROM Project p
+            WHERE p.Key=$key AND EXISTS(SELECT 1 FROM Member m JOIN "User" u ON u.ID=m.UserID
+                WHERE m.ServerID=p.ServerID AND u.DiscordUserID=$owner AND m.LeftAt IS NULL);
+            """;
+        command.Parameters.AddWithValue("$key", projectKey);
+        command.Parameters.AddWithValue("$owner", ownerId);
+        command.Parameters.AddWithValue("$caller", callerId);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? new(reader.GetString(0), reader.GetInt64(1) == 1) : null;
+    }
+
+    /// <summary>
+    /// Every (project key, owner Discord ID) pair whose Swarm sessions <paramref name="callerId"/> may prompt:
+    /// projects on servers where both the caller and the owner are active members. One query for pickers.
+    /// </summary>
+    public async Task<HashSet<(string ProjectKey, string OwnerId)>> GetSwarmPeersAsync(string callerId,
+        CancellationToken ct = default)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(ct);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT p.Key, ou.DiscordUserID FROM Project p
+            JOIN Member cm ON cm.ServerID=p.ServerID AND cm.LeftAt IS NULL
+            JOIN "User" cu ON cu.ID=cm.UserID AND cu.DiscordUserID=$caller
+            JOIN Member om ON om.ServerID=p.ServerID AND om.LeftAt IS NULL
+            JOIN "User" ou ON ou.ID=om.UserID;
+            """;
+        command.Parameters.AddWithValue("$caller", callerId);
+        var peers = new HashSet<(string, string)>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) peers.Add((reader.GetString(0), reader.GetString(1)));
+        return peers;
+    }
+
     public async Task SetSessionStateAsync(Guid sessionId, string state, CancellationToken ct = default)
     {
         await using var connection = database.CreateConnection();

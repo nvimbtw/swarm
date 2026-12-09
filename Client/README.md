@@ -81,7 +81,7 @@ For T3, MCP readiness records the last successful verification in that thread. A
 | `model`, `reasoning` | Optional; choices come from that daemon. Explicit changes persist for subsequent Codex turns. |
 | `delivery` | Defaults to Queue. The picker offers Inject only for native Codex, where it steers the current active turn and rejects model/reasoning changes. |
 
-Solo permits only the paired Discord owner. Swarm permits any Discord user able to invoke the bot; there is no project-membership or guild scoping yet. Choose Swarm only when that sharing is intended.
+Solo permits only the paired Discord owner. Swarm also permits active members of the session's project (the backend's provisioned `Member` rows for that project's server); everyone else gets a private refusal naming the project. If the `--project` label isn't provisioned on the backend, or you aren't an active member of it, a Swarm session stays owner only. Choose Swarm only when that sharing is intended.
 
 `/agent` creates a public receipt containing the full prompt and selected agent before delivery. Results reply to that receipt and include an “In response to” excerpt, so the conversation stays understandable even if the receipt is later deleted. The receipt ID is also included in the native prompt for explicit MCP replies.
 
@@ -178,7 +178,7 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 
 | Symptom | Check or action |
 | --- | --- |
-| Empty Discord session picker | Check `registration.control` and `delivery.ready`. Metadata-only sessions are hidden. Solo also requires the paired Discord account. Ended conversations (settled/archived/deleted T3 thread, unloaded Codex thread, exited or `/clear`ed Claude session) are unregistered by the connector within about 30 seconds (`SWARM_LIVENESS_SECONDS`); connect again to bring one back under the same ID. |
+| Empty Discord session picker | Check `registration.control` and `delivery.ready`. Metadata-only sessions are hidden. Solo also requires the paired Discord account; Swarm requires the paired account or active membership of the session's provisioned project. Ended conversations (settled/archived/deleted T3 thread, unloaded Codex thread, exited or `/clear`ed Claude session) are unregistered by the connector within about 30 seconds (`SWARM_LIVENESS_SECONDS`); connect again to bring one back under the same ID. |
 | `mcp_live_reload_unavailable` / `mcp_config_unavailable` | Run the full `mcp.registration_command` printed by `connect` in the same Codex profile. If config could not be read, check any existing entry with `codex mcp get swarm` first. Keep the connector running, restart Codex, resume the same thread, and retry `connect` to verify readiness. |
 | `mcp_config_conflict` | Another `swarm` MCP entry exists; the connector preserves it. Inspect that entry before deciding how to resolve the conflict. |
 | `pairing_required` | Pair again if the credential was revoked, replaced, or the backend database was reset. Credentials persist across ordinary backend restarts. |

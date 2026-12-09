@@ -24,7 +24,10 @@ if (args.Contains("--serve"))
     {
         ["Workspace:Projects:0:Key"] = "swarm", ["Workspace:Projects:0:GuildId"] = "1",
         ["Workspace:Projects:0:JiraProjectKey"] = FakeJira.Project,
-        ["Workspace:Projects:0:MemberDiscordIds:0"] = "discord-test-owner"
+        ["Workspace:Projects:0:MemberDiscordIds:0"] = "discord-test-owner",
+        // Connector tests prompt the owner's Swarm sessions as fellow project members.
+        ["Workspace:Projects:0:MemberDiscordIds:1"] = "other-user",
+        ["Workspace:Projects:0:MemberDiscordIds:2"] = "another-user"
     }).Build();
     await new ProjectProvisioning(hostDatabase.Database).ApplyAsync(workspaceConfiguration);
     builder.Services.AddSingleton(hostDatabase.Database);
@@ -77,7 +80,7 @@ if (args.Contains("--serve"))
         try { return Results.Json(await router.SubmitAsync(new(sender, 123), request)); }
         catch (AgentRequestException error) { return Results.Json(new { error = error.Message }, statusCode: 400); }
     });
-    app.MapGet("/test/agent/{sender}", (string sender, SessionRegistry registry) => registry.Available(sender));
+    app.MapGet("/test/agent/{sender}", async (string sender, SessionRegistry registry) => await registry.AvailableAsync(sender));
     app.MapGet("/test/agent-events", (TestAgentSink sink) => sink.Events.Select(x => new { destination = x.Destination, update = x.Update }).ToArray());
     app.MapGet("/test/chat-sent", (TestDiscordChat chat) => chat.Sent.ToArray());
     await app.StartAsync();
@@ -153,16 +156,17 @@ Check(registry.List("owner").Length == 2, "Old transport cleanup cannot remove a
 // Availability and execution share exactly the same authorization predicate.
 var controlled = registration with { SessionId = Guid.NewGuid(), Control = true };
 await registry.RegisterAsync(connectionA, identity, controlled);
-Check(registry.Available("owner").Length == 1, "Owner can use controlled Solo session");
-Check(registry.Available("stranger").Length == 0, "Solo session is hidden from other users");
-Check(registry.FindAvailable("stranger", controlled.SessionId) is null, "Forged Solo ID is rejected");
+Check((await registry.AvailableAsync("owner")).Length == 1, "Owner can use controlled Solo session");
+Check((await registry.AvailableAsync("stranger")).Length == 0, "Solo session is hidden from other users");
+Check(await registry.FindAvailableAsync("stranger", controlled.SessionId) is null, "Forged Solo ID is rejected");
 await registry.RegisterAsync(connectionA, identity, controlled with { Mode = "swarm" });
-Check(registry.Available("stranger").Length == 1, "Swarm allows other Discord users");
+Check((await registry.AvailableAsync("stranger")).Length == 0,
+    "Swarm session of an unprovisioned project stays owner only");
 await registry.RegisterAsync(connectionA, identity, controlled with { Control = false });
-Check(registry.Available("owner").Length == 0, "Metadata-only registrations are not controllable");
+Check((await registry.AvailableAsync("owner")).Length == 0, "Metadata-only registrations are not controllable");
 Check(await registry.RemoveOwnedAsync("stranger", controlled.SessionId) is null, "Another Discord user cannot disconnect an owned session");
 Check((await registry.RemoveOwnedAsync("owner", controlled.SessionId))?.SessionId == controlled.SessionId, "Owner can disconnect their own session");
-Check(registry.FindAvailable("owner", controlled.SessionId) is null, "Disconnected session is removed from availability");
+Check(await registry.FindAvailableAsync("owner", controlled.SessionId) is null, "Disconnected session is removed from availability");
 
 // Correlation binds replies to both the selected session and its authenticated transport.
 var sink = new TestAgentSink();
@@ -237,6 +241,7 @@ await WorkspaceChecks.RunAsync();
 await JiraChecks.RunAsync();
 await SessionLifecycleChecks.RunAsync();
 await WorkerDefaultChecks.RunAsync();
+await SwarmAccessChecks.RunAsync();
 
 sealed class TestClock : TimeProvider
 {

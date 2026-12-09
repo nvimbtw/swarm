@@ -23,16 +23,24 @@ public sealed class AgentCommand(AgentRouter agents, SessionRegistry sessions, W
             AutocompleteProviderType = typeof(AgentDeliveryAutocomplete), MaxLength = 10)]
             string delivery = "queue")
     {
-        var selected = SessionAutocompleteChoices.Resolve(sessions.Available(Context.User.Id.ToString()), session);
-        if (selected is null)
+        var user = Context.User.Id.ToString();
+        // Refuse privately before the public deferred reply, so only the caller sees why. A picked choice
+        // is a session ID and gets the full Solo/Swarm explanation; typed text must name an offered session.
+        // AgentRouter repeats the access check authoritatively when the prompt is delivered.
+        var access = Guid.TryParse(session, out var sessionId)
+            ? await sessions.CheckAccessAsync(user, sessionId)
+            : SessionAutocompleteChoices.Resolve(await sessions.AvailableAsync(user), session) is { } typed
+                ? new SessionAccess(SessionAccessResult.Allowed, typed)
+                : null;
+        if (access is not { Allowed: true })
         {
             // Nothing was sent, so this is not a delivery failure; only the caller needs to see why.
-            await RespondPrivatelyAsync(Guid.TryParse(session, out _)
-                ? "Not sent: that session is no longer connected or you may not use it. Pick one from the list."
-                : "Not sent: choose a connected session from the list (`choose_a_connected_session`).");
+            await RespondPrivatelyAsync(access is null
+                ? "Not sent: choose a connected session from the list (`choose_a_connected_session`)."
+                : "Not sent: " + access.Explanation);
             return;
         }
-        await DeliverAsync(selected, prompt, model, reasoning, delivery);
+        await DeliverAsync(access.Session!, prompt, model, reasoning, delivery);
     }
 
     [SlashCommand("work", "Send a prompt to your default worker (set it with /setup-worker)")]
