@@ -14,7 +14,8 @@ namespace Swarm.Server.Controllers;
 public sealed class SessionSocketController(PairingService pairing, SessionRegistry registry, AgentRouter agents,
     DiscordChatService chat, WorkspaceService workspace, AgentDelegation delegation,
     ConnectionDiagnostics diagnostics, IHostApplicationLifetime lifetime,
-    ILogger<SessionSocketController> logger) : ControllerBase
+    ILogger<SessionSocketController> logger,
+    OverlapTracker overlaps) : ControllerBase
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -36,7 +37,7 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
         using var sendGate = new SemaphoreSlim(1, 1);
         bool credentialValid = true;
         var chatRequests = new List<Task>();
-        agents.Connect(connectionId, SendCore, () => credentialValid);
+        agents.Connect(connectionId, SendCore, () => credentialValid, identity);
         try
         {
             await Send(new { type = "hello", version = 1, ownerId = identity.OwnerId });
@@ -118,10 +119,21 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
                                 ?? throw new JsonException("Invalid agent request");
                             chatRequests.Add(HandleAgentTool(requestId!, message.GetProperty("type").GetString()!, agentRequest));
                             break;
+                        case "agent.spawn.reply":
+                            agents.AcceptSpawnReply(connectionId, message.GetProperty("payload"));
+                            break;
                         case "agent.reply":
                         case "agent.event":
                             await agents.AcceptAsync(connectionId, message.GetProperty("type").GetString()!,
                                 message.GetProperty("payload"));
+                            break;
+                        case "session.activity":
+                            var activity = message.GetProperty("payload").Deserialize<ActivityReport>(JsonOptions)
+                                ?? throw new JsonException("Invalid activity report");
+                            var current = await overlaps.ReportAsync(connectionId, activity, ct);
+                            await Send(current is null
+                                ? new { id = requestId, type = "error", error = "session_unavailable_or_not_allowed" }
+                                : new { id = requestId, type = "session.activity.recorded", payload = new { overlaps = current } });
                             break;
                         case "session.register":
                             var registration = message.GetProperty("payload").Deserialize<SessionRegistration>(JsonOptions);
@@ -137,15 +149,14 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
                                 type = "session.registered",
                                 payload = await registry.RegisterAsync(connectionId, identity, registration, ct)
                             });
+                            // Solo sessions are never compared: drop any activity reported while in Swarm mode.
+                            if (registration.Mode != "swarm") await overlaps.ForgetAsync(registration.SessionId);
                             break;
                         case "session.unregister":
                             Guid sessionId = message.GetProperty("payload").GetProperty("sessionId").GetGuid();
-                            await Send(new
-                            {
-                                id = requestId,
-                                type = "session.unregistered",
-                                removed = await registry.RemoveAsync(connectionId, sessionId, ct)
-                            });
+                            bool unregistered = await registry.RemoveAsync(connectionId, sessionId, ct);
+                            if (unregistered) await overlaps.ForgetAsync(sessionId);
+                            await Send(new { id = requestId, type = "session.unregistered", removed = unregistered });
                             break;
                         case "session.list":
                             await Send(new { id = requestId, type = "session.listed", payload = registry.List(identity.OwnerId) });
@@ -172,6 +183,7 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
             await cancellation.CancelAsync();
             await Task.WhenAll(chatRequests);
             await registry.DisconnectAsync(connectionId);
+            await overlaps.DisconnectAsync(connectionId);
             await agents.DisconnectAsync(connectionId);
             diagnostics.CloseConnection(connectionId);
         }

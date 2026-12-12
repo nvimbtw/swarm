@@ -11,6 +11,21 @@ from .protocol import MAX_OUTPUT_CHARS
 MAX_CLI_BYTES = 1024 * 1024
 # `t3 thread show` reports a deleted or unknown thread on stderr with this text.
 GONE_MARKER = b"no longer available"
+# `t3 thread start` refuses a folder outside every T3 project with this text.
+NO_PROJECT_MARKER = b"No T3 Code project matches"
+# T3 model options are provider specific: `t3 thread start --option <id>=<value>`.
+T3_EFFORT_OPTION = {"codex": "reasoningEffort", "claudeAgent": "effort"}
+
+
+def t3_provider(model):
+    """T3 needs a provider instance with --model: Claude models run on claudeAgent, the rest on codex."""
+    return "claudeAgent" if model.lower().startswith(("claude", "opus", "sonnet", "haiku", "fable")) else "codex"
+
+
+def cli_error(errors):
+    """First line of T3's own error text, bounded and printable, for the Discord error message."""
+    line = next((x.strip() for x in errors.decode(errors="replace").splitlines() if x.strip()), "")
+    return "".join(c for c in line if c.isprintable())[:200]
 
 
 class T3Adapter:
@@ -20,7 +35,10 @@ class T3Adapter:
         self.pending = defaultdict(int)
         self.locks = {}
 
-    async def call(self, verb, *arguments, timeout=8, message=None):
+    async def run(self, verb, *arguments, timeout=8, message=None):
+        """Run `t3 thread <verb> --json`; returns (exit code, stdout, bounded stderr).
+
+        Raises OSError, TimeoutError or ValueError when the CLI cannot be run or answers too much."""
         base_dir = ["--base-dir", self.base_dir] if self.base_dir else []
         process = None
         try:
@@ -50,17 +68,7 @@ class T3Adapter:
                 # Drain stderr concurrently so a chatty CLI cannot block on a full pipe.
                 _, errors = await asyncio.gather(read_output(), read_errors())
                 await process.wait()
-                if message is None and process.returncode:
-                    if GONE_MARKER in errors:
-                        raise HarnessError("t3_thread_gone")
-                    raise ValueError("T3 read failed")
-                result = json.loads(output)
-                if not isinstance(result, list if verb == "list" else dict):
-                    raise ValueError("Invalid T3 response")
-                return result
-        except (OSError, TimeoutError, ValueError):
-            code = "delivery_unknown" if message is not None else "t3_thread_unavailable_check_local_cli"
-            raise HarnessError(code) from None
+                return process.returncode, bytes(output), errors
         finally:
             if process and process.returncode is None:
                 try:
@@ -68,6 +76,54 @@ class T3Adapter:
                 except ProcessLookupError:
                     pass
                 await process.communicate()
+
+    async def call(self, verb, *arguments, timeout=8, message=None):
+        try:
+            code, output, errors = await self.run(verb, *arguments, timeout=timeout, message=message)
+            if message is None and code:
+                if GONE_MARKER in errors:
+                    raise HarnessError("t3_thread_gone")
+                raise ValueError("T3 read failed")
+            result = json.loads(output)
+            if not isinstance(result, list if verb == "list" else dict):
+                raise ValueError("Invalid T3 response")
+            return result
+        except (OSError, TimeoutError, ValueError):
+            code = "delivery_unknown" if message is not None else "t3_thread_unavailable_check_local_cli"
+            raise HarnessError(code) from None
+
+    async def start(self, workspace, title, model, effort, message):
+        """Start a new thread in the T3 project containing `workspace`; returns its thread ID.
+
+        T3 needs a first message. The path must already be inside a T3 project: Swarm never creates one."""
+        arguments = ["--title", title]
+        if effort and not model:
+            raise HarnessError("t3_effort_requires_model")
+        if model:
+            provider = t3_provider(model)
+            arguments += ["--provider", provider, "--model", model]
+            if effort:
+                arguments += ["--option", f"{T3_EFFORT_OPTION[provider]}={effort}"]
+        try:
+            code, output, errors = await self.run("start", *arguments, "--", workspace, "-",
+                                                  timeout=30, message=message)
+        except TimeoutError:
+            # The thread may exist already; never start a second one.
+            raise HarnessError("t3_start_unconfirmed_check_t3") from None
+        except (OSError, ValueError):
+            raise HarnessError("t3_cli_unavailable") from None
+        if code:
+            detail = cli_error(errors)
+            if NO_PROJECT_MARKER in errors:
+                raise HarnessError("t3_path_not_in_a_t3_project" + (": " + detail if detail else ""))
+            raise HarnessError("t3_start_failed" + (": " + detail if detail else ""))
+        try:
+            thread_id = json.loads(output)["threadId"]
+        except (ValueError, KeyError, TypeError):
+            thread_id = None
+        if not isinstance(thread_id, str) or not thread_id or len(thread_id) > 250:
+            raise HarnessError("t3_start_unconfirmed_check_t3")
+        return thread_id
 
     async def attach(self, session):
         thread_id = session["harness_session_id"]
