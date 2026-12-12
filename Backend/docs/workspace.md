@@ -64,6 +64,8 @@ Compatibility choices:
 
 Document writes commit before Discord side effects. Documents have a nullable unique ThreadID reference. When the project's `docs` channel is mapped, the Discord publisher creates a thread, attaches it to the document and sends a create/update summary. Deletes archive the linked thread and mark the database mapping deleted. Jira issues are mirrored by one embed per issue thread, described below. DocumentRevision.PublishState starts as `pending`; publishing sends versioned Markdown parts, records each DiscordMessage in DocumentMessage and then marks the revision published. Soft deletes preserve document revisions for later archival.
 
+Overlap warnings also post to the project's `#agents` channel: one silent message when two teammates' Swarm-mode agents change the same files of the same repository, and another only when more files join that overlap. Activity snapshots stay in `OverlapTracker` memory; no table stores them. See [overlap warnings](../../Client/docs/protocol.md#overlap-warnings).
+
 Use `/setup-project` to create and persist a category with `#initiatives`, the `#jira` forum, `#prs`, `#docs` and `#stats`; its optional `jira-project` option saves the Jira project key. Use `/clean-project` with the project key to delete the mapped channels (the `#jira` forum and its posts included) followed by their category. It also clears the Discord IDs from project records, detaches documents from deleted threads and removes the issue-thread links, while preserving workspace history.
 
 ## Provision a project before using its tools

@@ -19,6 +19,7 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `discord_images.py` | Optional bounded downloads of Discord CDN attachments for stdio MCP. |
 | `workspace_tools.py` | Explicit initiative/work-item (Jira) and document tool schemas; shared operation allowlist. |
 | `mcp_setup.py` | Native config registration, live MCP refresh, inventory and connection verification. |
+| `activity.py` | Git snapshots of Swarm-mode workspaces and change-only `session.activity` reports. |
 | `SessionSocketController` | Authenticated backend transport, frame bounds, serialized sends. |
 | `SessionRegistry` | Installation ownership, reconnect rebinding, Solo/Swarm availability. |
 | `AgentRouter` | Request admission, acknowledgment waiters, authenticated event routing. |
@@ -26,6 +27,7 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `SpawnCommand`, `AgentSpawner` | `/spawn`: owner-only machine choice, `agent.spawn` exchange, default worker and first prompt. |
 | `AgentDiscordPublisher` | Bounded Discord publication outside the socket receive loop. |
 | `DiscordChatService`, `DiscordChatClient` | Session/transport binding, Discord permission checks, history, posting and reactions. |
+| `OverlapTracker`, `OverlapPublisher` | In-memory activity snapshots, overlap detection and dedupe; silent `#agents` posts and `session.overlaps` notices. |
 
 ## Pairing and registration
 
@@ -52,6 +54,7 @@ Every subsequent envelope contains `version: 1`, `id`, `type`, and, when needed,
 | `discord.emojis` | `sessionId`, `channelId`, optional `query` (up to 32 chars), `limit` (1–50, defaults to 20), `afterEmojiId` | `discord.result` with `guildId`, `emojis`, `nextAfterEmojiId` |
 | `workspace.<entity>.<action>` | Connector-bound `sessionId`, action fields described below | `workspace.result` with `item`, deletion confirmation, or `items`/`total`/`nextAfterId` |
 | `agent.list`, `agent.send`, `agent.result` | Connector-bound `sessionId`, fields described under [agent-to-agent requests](#agent-to-agent-requests) | `agent.result` |
+| `session.activity` | `sessionId`, `repo` (null withdraws), `branch`, `files`, `truncated`; see [overlap warnings](#overlap-warnings) | `session.activity.recorded`, with `overlaps` |
 
 Errors use `type: error` with an `error` code. The unauthenticated `/ws` greeting demo is unrelated to this protocol.
 
@@ -112,6 +115,22 @@ Rules, all enforced by the backend:
 The target receives the prompt as a `requestKind: delegate` submission with `requesterSessionId`, `requesterName` and `parentRequestId`. Its harness prompt states which agent asked. `WorkRequest` stores the requester's owner as `RequesterUserID`, the requesting session as `RequesterSessionID`, and `Kind` `agent.delegate`.
 
 `agent.result` returns the status, `done`, error and stored final output of a request the calling session sent. Output is trimmed from the front so the reply fits the socket frame, and `outputTruncated` is then set. Without `requestId` it lists the ten most recent requests the session sent. The MCP tools can poll for up to 50 seconds (`wait_seconds`). With `notify`, Swarm queues the outcome back to the requesting session as a new `requestKind: result` prompt once the request is final. It runs on the requester owner's authority and posts its answer to the same channel. A lost send reply yields `agent_delivery_unknown_check_results`; list recent requests before resending.
+
+## Overlap warnings
+
+The connector sends `session.activity` for registered Swarm-mode attachments only, and only when the report, the socket, or the registration's project or name changed. `repo` is the normalized `origin` URL (host and path, lowercase, no credentials, scheme, port or `.git`) or `root:<root commit>` when there is no shareable remote. `branch` is the current branch or `detached@<short hash>`. `files` are repository-relative paths from `git status --porcelain -z --untracked-files=all --no-renames` plus `git diff --name-only <default>...HEAD`, where `<default>` is `origin/HEAD`, else `origin/main` or `origin/master` (skipped when none exists). Git runs with `GIT_OPTIONAL_LOCKS=0` and a five-second timeout per command. The connector keeps the list within 500 paths and 48 KiB and then sets `truncated`. A repository-less folder sends nothing, and `repo: null` withdraws an earlier report, for example after switching to Solo. Reports go out every `SWARM_ACTIVITY_SECONDS` (default 60) and three seconds after a Swarm-mode request finishes.
+
+The backend validates the report (at most 500 paths of up to 1,024 characters, no control characters) and keeps the latest one per session in memory. It ignores reports from Solo sessions and drops a session's report when it re-registers in Solo, unregisters, is disconnected with `/swarm-disconnect`, or its connection closes. Two sessions are compared only when both are connected in Swarm mode, name the same project key and repository, belong to different Discord users, and both users are active members of that provisioned project. Their overlap is the intersection of their files, whatever their branches.
+
+Each session pair remembers the files it has already announced. A report that brings new files into the overlap queues one silent message (`SuppressNotifications`, mentions disabled) for the project's [`#agents` channel](#agent-to-agent-requests). It names both agents, their owners, harnesses and branches, and lists the overlapping files with new ones first, cut to fit one Discord message. Unchanged or shrinking overlaps post nothing, and an overlap that clears is forgotten. Without a category for `#agents`, nothing is posted.
+
+The reply carries the reporter's current overlaps. When a report or disconnect changes another session's overlaps, the backend sends that session's connector a notice with a fresh envelope ID and no reply:
+
+```json
+{"version": 1, "id": "uuid", "type": "session.overlaps", "payload": {"sessionId": "…", "overlaps": []}}
+```
+
+Each overlap has `sessionId`, `name`, `ownerId`, `harness`, `machineName` and `branch` of the other session, `ownBranch`, `repo`, up to 50 `files` and the full `fileCount`. The connector stores the latest list on the attachment, and `swarm_status` (`mcp-status`) returns it as `overlaps`. Agents are never prompted about overlaps. Older connectors ignore the notice. Nothing is stored in SQLite, so a backend restart clears every snapshot until the next reports.
 
 ## Harness requests and results
 

@@ -5,7 +5,7 @@ using Swarm.Server.Connections;
 
 namespace DiscordBot.Commands;
 
-public sealed class DisconnectCommand(AgentRouter agents, SessionRegistry sessions) : ApplicationCommandModule<ApplicationCommandContext>
+public sealed class DisconnectCommand(AgentRouter agents, SessionRegistry sessions, OverlapTracker overlaps) : ApplicationCommandModule<ApplicationCommandContext>
 {
     [SlashCommand("swarm-disconnect", "Disconnect one of your connected coding sessions")]
     public async Task Execute(
@@ -29,6 +29,7 @@ public sealed class DisconnectCommand(AgentRouter agents, SessionRegistry sessio
             else
             {
                 await agents.NotifySessionDisconnectedAsync(removed.ConnectionId, removed.SessionId);
+                await overlaps.ForgetAsync(removed.SessionId);
                 content = $"Disconnected `{removed.Name.Replace("`", "'")}` (`{removed.Harness}` on `{removed.Identity.MachineName.Replace("`", "'")}`).";
             }
         }

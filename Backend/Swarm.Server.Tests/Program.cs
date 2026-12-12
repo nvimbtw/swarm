@@ -64,6 +64,9 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<TestDiscordChat>();
     builder.Services.AddSingleton<IDiscordChat>(s => s.GetRequiredService<TestDiscordChat>());
     builder.Services.AddSingleton<DiscordChatService>();
+    builder.Services.AddSingleton(s => new RecordingOverlapPublisher(s.GetRequiredService<AgentRouter>()));
+    builder.Services.AddSingleton<IOverlapPublisher>(s => s.GetRequiredService<RecordingOverlapPublisher>());
+    builder.Services.AddSingleton<OverlapTracker>();
     builder.Services.AddSingleton<ConnectionDiagnostics>();
     builder.Services.AddControllers().AddApplicationPart(typeof(PairingController).Assembly);
     builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("pairing", limiter =>
@@ -84,8 +87,8 @@ if (args.Contains("--serve"))
         finally { sockets.TryRemove(context.TraceIdentifier, out _); }
     });
     app.MapControllers();
-    app.MapPost("/test/approve/{id}", (string id, PairingService pairing) =>
-        Results.Json(pairing.Approve(id, "discord-test-owner")));
+    app.MapPost("/test/approve/{id}", (string id, string? owner, PairingService pairing) =>
+        Results.Json(pairing.Approve(id, owner ?? "discord-test-owner")));
     app.MapPost("/test/drop-connections", () =>
     {
         foreach (var context in sockets.Values) context.Abort();
@@ -117,6 +120,7 @@ if (args.Contains("--serve"))
         (await defaults.ResolveAsync(sender, channel)).Session?.SessionId);
     app.MapGet("/test/agent-events", (TestAgentSink sink) => sink.Events.Select(x => new { destination = x.Destination, update = x.Update }).ToArray());
     app.MapGet("/test/chat-sent", (TestDiscordChat chat) => chat.Sent.ToArray());
+    app.MapGet("/test/overlap-warnings", (RecordingOverlapPublisher overlaps) => overlaps.Warnings.ToArray());
     await app.StartAsync();
     Console.WriteLine(app.Urls.Single());
     await app.WaitForShutdownAsync();
@@ -284,6 +288,7 @@ await SpawnChecks.RunAsync();
 await SwarmMentionChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
 await AgentChannelChecks.RunAsync();
+await OverlapChecks.RunAsync();
 await DigestChecks.RunAsync();
 
 sealed record TestSpawn(SpawnRequest Request, string? Machine = null, ulong? DefaultChannelId = null);

@@ -104,6 +104,13 @@ class BackendLink:
                                 from .claude import ClaudeAdapter
                                 await ClaudeAdapter.reset(channel)
                 continue
+            if result.get("version") == 1 and result.get("type") == "session.overlaps":
+                # Overlap warning: a teammate's agent now shares (or no longer shares) changed files.
+                payload = result.get("payload") or {}
+                session = self.sessions.get(payload.get("sessionId"))
+                if session is not None and isinstance(payload.get("overlaps"), list):
+                    session["overlaps"] = payload["overlaps"]
+                continue
             if result.get("version") == 1 and result.get("type") in {
                     "agent.submit", "agent.describe", "agent.spawn", "agent.spawn.options"}:
                 spawn = result["type"].startswith("agent.spawn")
@@ -252,6 +259,9 @@ class BackendLink:
         async def emit(update):
             await acknowledged.wait()
             await self.publish_agent_update(ws, payload, update)
+            activity = getattr(self.service, "activity", None)
+            if activity and update.get("status") != "started" and session["registration"]["mode"] == "swarm":
+                activity.poke()  # The agent's edits may have changed its overlap with teammates.
 
         # The prompt only offers agent-to-agent tools to sessions that may use them.
         request = {**payload, "sessionMode": session["registration"]["mode"]}

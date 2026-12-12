@@ -111,7 +111,10 @@ def create_server(home, backend, *, session_id=None, harness_session_id=None, wo
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     async def swarm_status(ctx: Context) -> dict:
-        """Verify this calling thread's Swarm attachment and backend connection without posting to Discord."""
+        """Verify this calling thread's Swarm attachment and backend connection without posting to Discord.
+
+        In Swarm mode, `overlaps` lists teammates' agents changing the same files of this repository
+        (their session, owner, branch, shared files). Coordinate with them before pushing."""
         status = await call("status", ctx)
         if channel:
             channel.start_polling(ctx.request_context.session)

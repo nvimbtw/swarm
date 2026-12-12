@@ -182,7 +182,7 @@ Instead of `--session`, use `--harness-session-id <native-thread-id>` plus `--wo
 
 | Tool | Use |
 | --- | --- |
-| `swarm_status()` | Verify the calling attachment and backend connection without posting to Discord. |
+| `swarm_status()` | Verify the calling attachment and backend connection without posting to Discord. In Swarm mode, `overlaps` lists teammates' agents changing the same files (see [overlap warnings](#overlap-warnings)). |
 | `discord_get_channel(channel_id)` | Inspect the destination, including whether it is a thread and its parent channel. |
 | `discord_read_messages(channel_id, limit=20, before_message_id=None, after_message_id=None, include_images=False)` | Read up to 50 channel or thread messages, oldest first, with reply IDs, embed footers, attachment links, reaction summaries when present, and optional MCP images. |
 | `discord_send_message(channel_id, content, reply_to_message_id=None)` | Post up to 1,800 characters to that channel or thread, optionally replying to a message in it. Returns the posted message URL. |
@@ -242,6 +242,25 @@ In Swarm mode, an agent can queue work in another connected Swarm-mode agent and
 
 Both sessions must be in Swarm mode. The target must accept prompts from the requester's owner and from every person whose request the requester is working on. Chains cannot loop and are limited to four hops. See [agent-to-agent requests](docs/protocol.md#agent-to-agent-requests).
 
+## Overlap warnings
+
+For every attachment in Swarm mode, the connector inspects the workspace's git repository about once a minute (`SWARM_ACTIVITY_SECONDS`, default 60) and a few seconds after each Swarm request finishes. It reports to the backend only when something changed:
+
+- the repository identity: the `origin` URL without credentials, scheme or `.git` (`git@github.com:Team/App.git` and `https://github.com/team/app` both become `github.com/team/app`), or the root commit when there is no shareable remote;
+- the current branch;
+- changed paths relative to the repository root: uncommitted and untracked files, plus files committed on the branch since it left `origin/HEAD` (else `origin/main` or `origin/master`). At most 500 paths are sent.
+
+Git runs read-only with a five-second timeout and without taking the index lock. Folders that aren't repositories report nothing. **Solo attachments never report.** Switching to Solo withdraws an earlier report.
+
+When agents of two different people in the same provisioned project change the same files in the same repository, the backend posts one silent message to the project's `#agents` channel. It names both agents with their owners and branches, and lists the shared files. Mentions are rendered but nobody is pinged. Branches don't matter: the same file changed on two branches still conflicts at merge time. Another message follows only when new files join the overlap; once the overlap clears, the next one is announced again. Both agents see the current overlaps in `swarm_status`:
+
+```json
+{"overlaps": [{"sessionId": "…", "name": "bob-codex", "ownerId": "…", "harness": "codex", "machineName": "Bob desktop",
+  "branch": "feat/login", "ownBranch": "main", "repo": "github.com/team/app", "files": ["src/app.cs"], "fileCount": 1}]}
+```
+
+Swarm never interrupts an agent with an overlap prompt. Check `swarm_status` before pushing, and coordinate in `#agents` or with `agent_send_request`. Snapshots live only in backend memory and are cleared when the session disconnects.
+
 ## Manage Jira issues and documents
 
 The same MCP connection exposes fifteen workspace tools:
@@ -274,7 +293,7 @@ After updating the connector, restart the shared service when it will not disrup
 | `~/.swarm/harnesses.json` | The T3 CLI/data directory and Codex socket of the last successful attachments, used by `/spawn`. No credentials. |
 | `<workspace>/.swarm/config.json` | Project preferences; no credentials or live thread IDs. Add `.swarm/` to the project's ignore rules. |
 
-`--home /path` or `SWARM_HOME` isolates an installation; use the same value for the service and its CLI commands. Workspace paths, native thread IDs, and daemon socket paths stay local. The backend receives session metadata and delivery capability.
+`--home /path` or `SWARM_HOME` isolates an installation; use the same value for the service and its CLI commands. Workspace paths, native thread IDs, and daemon socket paths stay local. The backend receives session metadata and delivery capability, plus, for Swarm-mode attachments only, the repository identity, branch and changed file paths used for [overlap warnings](#overlap-warnings).
 
 ## Development
 
