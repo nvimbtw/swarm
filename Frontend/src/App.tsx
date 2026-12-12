@@ -4,6 +4,7 @@ import { AppShell } from './components/shell/AppShell'
 import { AdminPage } from './pages/AdminPage'
 import { DisplayPage } from './pages/DisplayPage'
 import { OverviewPage } from './pages/OverviewPage'
+import { WorkPage } from './pages/WorkPage'
 import { AccessibilityPage, ImprintPage, PrivacyPage } from './pages/LegalPages'
 import { NotFoundPage, PreviewNotice } from './pages/PreviewNotice'
 
@@ -23,7 +24,7 @@ export function App() {
             <Route path="/" element={<Navigate to="/overview" replace />} />
             <Route path="/admin" element={<AdminPage />} />
             <Route path="/overview" element={<OverviewPage />} />
-            <Route path="/work" element={<PreviewNotice title="Work" />} />
+            <Route path="/work" element={<WorkPage />} />
             <Route path="/sessions" element={<PreviewNotice title="Sessions" />} />
             <Route path="/privacy" element={<PrivacyPage />} />
             <Route path="/imprint" element={<ImprintPage />} />

@@ -18,6 +18,7 @@ const apiTarget = process.env.SWARM_API_TARGET || 'http://127.0.0.1:5142'
 // while /diagnostics has no prefix, so only the rest drops /api.
 const apiProxy = {
   '/api/pairing': { target: apiTarget, changeOrigin: true },
+  '/api/dashboard': { target: apiTarget, changeOrigin: true },
   '/api': {
     target: apiTarget,
     changeOrigin: true,
