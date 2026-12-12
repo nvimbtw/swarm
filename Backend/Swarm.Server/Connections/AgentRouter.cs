@@ -10,7 +10,11 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
 {
     private sealed record Transport(Func<object, CancellationToken, Task> Send, Func<bool> Authenticated);
     private sealed record PendingRequest(Guid ConnectionId, Guid SessionId, AgentDestination Destination,
-        TaskCompletionSource<JsonElement> Acknowledgment, DateTimeOffset CreatedAt, bool Persistent);
+        TaskCompletionSource<JsonElement> Acknowledgment, DateTimeOffset CreatedAt, bool Persistent,
+        Guid? RequesterSessionId = null, Func<AgentEvent, Task>? OnFinished = null);
+
+    /// <summary>A request that a session is working on or has queued: who sent it and where results go.</summary>
+    public sealed record InFlightRequest(Guid RequestId, string SenderId, ulong ChannelId, Guid? RequesterSessionId);
 
     private readonly ConcurrentDictionary<Guid, Transport> _connections = new();
     private readonly ConcurrentDictionary<Guid, PendingRequest> _pendingRequests = new();
@@ -32,13 +36,15 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
             if (!_pendingRequests.TryRemove(requestId, out _)) continue;
             request.Acknowledgment.TrySetException(new AgentRequestException("connection_lost_delivery_unknown"));
             if (request.Persistent) await data.RecordRequestUpdateAsync(requestId, "unknown", error: "Connection lost; delivery state is unknown.");
-            await sink.PublishAsync(request.Destination, new AgentEvent(requestId, request.SessionId, "unknown",
-                Error: "Connection lost. Check the local conversation before resending; accepted work is not replayed."));
+            var lost = new AgentEvent(requestId, request.SessionId, "unknown",
+                Error: "Connection lost. Check the local conversation before resending; accepted work is not replayed.");
+            await sink.PublishAsync(request.Destination, lost);
+            Finished(request, lost);
         }
     }
 
     public Task<JsonElement> DescribeAsync(string senderId, Guid sessionId, CancellationToken ct = default) =>
-        ExchangeAsync(senderId, sessionId, "agent.describe", null, new(senderId, 0), ct);
+        ExchangeAsync(senderId, sessionId, "agent.describe", null, new(senderId, 0), ct, null);
 
     public async Task NotifySessionDisconnectedAsync(Guid connectionId, Guid sessionId, CancellationToken ct = default)
     {
@@ -50,14 +56,28 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         catch { /* Best-effort notification: the session is already removed from registry and database. */ }
     }
 
+    /// <summary>Requests queued for or running in <paramref name="sessionId"/>, oldest first.</summary>
+    public InFlightRequest[] InFlight(Guid sessionId) => _pendingRequests
+        .Where(x => x.Value.SessionId == sessionId && x.Value.Persistent)
+        .OrderBy(x => x.Value.CreatedAt)
+        .Select(x => new InFlightRequest(x.Key, x.Value.Destination.SenderId, x.Value.Destination.ChannelId,
+            x.Value.RequesterSessionId))
+        .ToArray();
+
+    /// <summary>How many requests <paramref name="requesterSessionId"/> has sent that have not finished.</summary>
+    public int OutstandingFrom(Guid requesterSessionId) =>
+        _pendingRequests.Values.Count(x => x.RequesterSessionId == requesterSessionId);
+
+    /// <param name="onFinished">Runs once, off the receive loop, when the request reaches a final state.</param>
     public async Task<AgentReply> SubmitAsync(AgentDestination destination, AgentRequest request,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Func<AgentEvent, Task>? onFinished = null)
     {
         if (string.IsNullOrWhiteSpace(request.Prompt) || request.Prompt.Length > 4000 ||
             request.Delivery is not ("queue" or "inject") || !ValidOptionalSetting(request.Model, 100) ||
             !ValidOptionalSetting(request.Reasoning, 40)) throw new AgentRequestException("invalid_request");
 
-        var result = await ExchangeAsync(destination.SenderId, request.SessionId, "agent.submit", request, destination, ct);
+        var result = await ExchangeAsync(destination.SenderId, request.SessionId, "agent.submit", request, destination, ct,
+            onFinished);
         return new(result.GetProperty("requestId").GetGuid(), result.GetProperty("status").GetString()!,
             result.TryGetProperty("error", out var error) ? error.GetString() : null);
     }
@@ -66,7 +86,7 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         (!string.IsNullOrWhiteSpace(value) && value.Length <= max && !value.Any(char.IsControl));
 
     private async Task<JsonElement> ExchangeAsync(string senderId, Guid sessionId, string type,
-        AgentRequest? request, AgentDestination destination, CancellationToken ct)
+        AgentRequest? request, AgentDestination destination, CancellationToken ct, Func<AgentEvent, Task>? onFinished)
     {
         var access = await registry.CheckAccessAsync(senderId, sessionId, ct);
         if (!access.Allowed) throw new AgentRequestException(access.Code);
@@ -78,7 +98,8 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         // Preserve the authenticated identity even if this session is renamed or disconnected before completion.
         destination = destination with { Agent = AgentAttribution.FromSession(session), Prompt = request?.Prompt };
         var pending = new PendingRequest(session.ConnectionId, sessionId, destination,
-            new(TaskCreationOptions.RunContinuationsAsynchronously), DateTimeOffset.UtcNow, request is not null);
+            new(TaskCreationOptions.RunContinuationsAsynchronously), DateTimeOffset.UtcNow, request is not null,
+            request?.Requester?.SessionId, onFinished);
         await TrackRequestAsync(requestId, pending, ct);
         bool persisted = false;
 
@@ -105,13 +126,19 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
                     prompt = request?.Prompt,
                     delivery = request?.Delivery,
                     model = request?.Model,
-                    reasoning = request?.Reasoning
+                    reasoning = request?.Reasoning,
+                    // Absent for prompts from people. Lets the receiving agent see that another agent asked.
+                    requestKind = request?.Requester?.Kind,
+                    requesterSessionId = request?.Requester?.SessionId,
+                    requesterName = request?.Requester?.Name,
+                    parentRequestId = request?.Requester?.ParentRequestId
                 }
             }, timeout.Token);
 
             var response = await pending.Acknowledgment.Task.WaitAsync(timeout.Token);
             var status = response.GetProperty("status").GetString();
             bool awaitingCompletion = type == "agent.submit" && status is ("queued" or "injected");
+            // A refused request was never accepted: its caller sees the reply, so no completion callback runs.
             if (!awaitingCompletion) _pendingRequests.TryRemove(requestId, out _);
             return response;
         }
@@ -147,6 +174,7 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
                 {
                     pending.Acknowledgment.TrySetException(new AgentRequestException("request_expired"));
                     if (pending.Persistent) await data.RecordRequestUpdateAsync(expiredId, "unknown", error: "Request expired.");
+                    Finished(pending, new AgentEvent(expiredId, pending.SessionId, "unknown", Error: "request_expired"));
                 }
             }
             if (_pendingRequests.Count >= MaxOutstandingRequests ||
@@ -184,5 +212,17 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         if (pending.Persistent) await data.RecordRequestUpdateAsync(id, update.Status, update.Output, update.Error);
         if (update.Status != "started" && !_pendingRequests.TryRemove(id, out _)) return;
         await sink.PublishAsync(pending.Destination, update);
+        if (update.Status != "started") Finished(pending, update);
+    }
+
+    /// <summary>Completion callbacks may submit new requests, so they never run on the socket receive loop.</summary>
+    private static void Finished(PendingRequest pending, AgentEvent update)
+    {
+        if (pending.OnFinished is not { } callback) return;
+        _ = Task.Run(async () =>
+        {
+            try { await callback(update); }
+            catch { /* Best effort: the result is stored and was published to Discord already. */ }
+        });
     }
 }

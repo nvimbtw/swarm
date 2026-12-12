@@ -23,7 +23,8 @@ async def rpc(home, request):
     try:
         writer.write((json.dumps(request, ensure_ascii=False) + "\n").encode())
         await writer.drain()
-        return json.loads(await asyncio.wait_for(reader.readline(), 60 if request.get("operation") == "connect" else 20))
+        wait = 60 if request.get("operation") == "connect" else 40 if request.get("operation") == "agent" else 20
+        return json.loads(await asyncio.wait_for(reader.readline(), wait))
     finally:
         writer.close()
         await writer.wait_closed()

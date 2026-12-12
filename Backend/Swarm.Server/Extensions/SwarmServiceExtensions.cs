@@ -60,6 +60,8 @@ public static class SwarmServiceExtensions
         services.AddSingleton<PairingService>();
         services.AddSingleton<SessionRegistry>();
         services.AddSingleton<AgentRouter>();
+        services.AddSingleton<AgentDelegation>();
+        services.AddSingleton(AgentDelegationOptions.From(configuration));
         services.AddSingleton<WorkerDefaults>();
         services.AddSingleton<IDiscordChat, DiscordChatClient>();
         services.AddSingleton<DiscordChatService>();

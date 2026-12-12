@@ -20,6 +20,7 @@ from swarm_client.harness import IDENTITY_ENV
 from swarm_client.storage import backend_origin, stable_session_id
 from swarm_client.backend import BackendError, BackendLink
 from swarm_client.service import Connector
+from swarm_client.mcp_setup import AGENT_TOOLS
 from swarm_client.workspace_tools import WORKSPACE_TOOLS
 from fixtures.codex_daemon import CodexDaemon
 
@@ -458,6 +459,146 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.assertEqual(cancelled[-1]["update"]["status"], "failed")
         self.assertEqual(cancelled[-1]["update"]["error"], "request_cancelled")
+
+    async def wait_for_events(self, predicate):
+        for _ in range(200):
+            async with self.http.get(self.origin + "/test/agent-events") as response:
+                events = [x["update"] for x in await response.json()]
+            if found := [x for x in events if predicate(x)]:
+                return found
+            await asyncio.sleep(0.05)
+        self.fail(f"No matching agent event: {events}")
+
+    async def test_agents_send_requests_to_swarm_agents_and_collect_results(self):
+        await self.pair()
+        sessions = {}
+        for name, mode in [("lead", "swarm"), ("helper", "swarm"), ("private", "solo")]:
+            connected = await self.call("connect", name=name, project="swarm", harness="codex", mode=mode,
+                workspace=self.temp.name, harness_session_id=str(uuid.uuid4()), control=True)
+            self.assertNotEqual(connected["status"], "error", connected)
+            sessions[name] = connected["session"]["registration"]["sessionId"]
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+
+        async def agent(caller, kind, **fields):
+            reply = await self.call("agent", session_id=sessions[caller], kind=kind, **fields)
+            return reply["result"] if reply["status"] == "ok" else reply
+
+        listed = await agent("lead", "agent.list")
+        self.assertEqual([x["name"] for x in listed["sessions"]], ["helper"], listed)
+        self.assertEqual((await agent("private", "agent.list"))["error"], "agent_requests_need_swarm_mode")
+        for target, error in [("private", "target_session_not_in_swarm_mode"), ("lead", "cannot_send_to_own_session")]:
+            refused = await agent("lead", "agent.send", targetSessionId=sessions[target], prompt="hi")
+            self.assertEqual(refused["error"], error)
+        # Tool arguments cannot pick the calling session.
+        spoofed = await agent("private", "agent.send", targetSessionId=sessions["helper"], prompt="hi",
+                              sessionId=sessions["lead"])
+        self.assertEqual(spoofed["error"], "agent_requests_need_swarm_mode")
+
+        sent = await agent("lead", "agent.send", targetSessionId=sessions["helper"], prompt="Delegated hello 🌍",
+                           channelId="123", notify=True)
+        self.assertEqual(sent["status"], "queued", sent)
+        self.assertEqual((sent["target"]["name"], sent["channelId"], sent["receiptMessageId"]), ("helper", "123", "900"))
+        async with self.http.get(self.origin + "/test/chat-sent") as response:
+            receipt = (await response.json())[-1]
+        self.assertEqual(receipt["content"], "lead → helper: Delegated hello 🌍")
+        self.assertEqual(receipt["attribution"]["sessionId"], sessions["lead"])
+
+        done = (await self.wait_for_events(lambda x: x["requestId"] == sent["requestId"] and x["status"] != "started"))[0]
+        self.assertEqual(done["status"], "completed")
+        self.assertIn("[Swarm agent request " + sent["requestId"], done["output"])
+        self.assertIn('from agent "lead"', done["output"])
+        self.assertIn("Delegated hello 🌍", done["output"])
+        result = await agent("lead", "agent.result", requestId=sent["requestId"])
+        self.assertTrue(result["done"], result)
+        self.assertEqual((result["status"], result["target"]["name"]), ("completed", "helper"))
+        self.assertIn("Delegated hello 🌍", result["output"])
+        self.assertEqual((await agent("helper", "agent.result", requestId=sent["requestId"]))["error"],
+                         "agent_request_not_found")
+        recent = await agent("lead", "agent.result")
+        self.assertEqual([x["requestId"] for x in recent["requests"]], [sent["requestId"]])
+        # notify_on_completion prompts the requester with the answer, which it then completes as usual.
+        woken = (await self.wait_for_events(lambda x: x["sessionId"] == sessions["lead"] and x["status"] == "completed"))[0]
+        self.assertIn("[Swarm agent result", woken["output"])
+        self.assertIn("finished with status: completed", woken["output"])
+
+        # A chain may not loop back to an agent that is already part of it.
+        busy = Path(self.temp.name) / "busy"
+        busy.touch()
+        status, root = await self.submit_harness_prompt(sessions["lead"], "Plan the release")
+        self.assertEqual((status, root["status"]), (200, "queued"), root)
+        child = await agent("lead", "agent.send", targetSessionId=sessions["helper"], prompt="Write the notes",
+                            parentRequestId=root["requestId"])
+        self.assertEqual((child["status"], child["parentRequestId"]), ("queued", root["requestId"]), child)
+        # The parent's channel is the default destination.
+        self.assertEqual(child["channelId"], "123")
+        loop = await agent("helper", "agent.send", targetSessionId=sessions["lead"], prompt="Ask back")
+        self.assertEqual(loop["error"], "agent_request_cycle")
+        stale = await agent("lead", "agent.send", targetSessionId=sessions["helper"], prompt="x",
+                            parentRequestId=str(uuid.uuid4()))
+        self.assertEqual(stale["error"], "parent_request_not_active")
+        busy.unlink()
+        await self.wait_for_events(lambda x: x["requestId"] == child["requestId"] and x["status"] == "completed")
+
+    async def test_agents_cannot_carry_a_request_to_a_session_its_sender_may_not_prompt(self):
+        await self.pair()
+        sessions = {}
+        for name, project in [("bridge", "other"), ("helper", "swarm")]:
+            connected = await self.call("connect", name=name, project=project, harness="codex", mode="swarm",
+                workspace=self.temp.name, harness_session_id=str(uuid.uuid4()), control=True)
+            sessions[name] = connected["session"]["registration"]["sessionId"]
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+
+        async def send():
+            reply = await self.call("agent", session_id=sessions["bridge"], kind="agent.send",
+                                    targetSessionId=sessions["helper"], prompt="Run the deploy")
+            return reply["result"] if reply["status"] == "ok" else reply
+
+        busy = Path(self.temp.name) / "busy"
+        busy.touch()
+        # "outsider" belongs to the "other" project only, so it may prompt bridge but not helper.
+        status, queued = await self.submit_harness_prompt(sessions["bridge"], "Ask helper to deploy", sender="outsider")
+        self.assertEqual((status, queued["status"]), (200, "queued"), queued)
+        self.assertEqual((await send())["error"], "requesting_person_not_allowed_on_target")
+        listed = await self.call("agent", session_id=sessions["bridge"], kind="agent.list")
+        self.assertEqual(listed["result"]["sessions"], [])
+        busy.unlink()
+        await self.wait_for_events(lambda x: x["requestId"] == queued["requestId"] and x["status"] == "completed")
+        # Once the outsider's request is finished, the owner's own authority applies again.
+        self.assertEqual((await send())["status"], "queued")
+
+    async def test_agent_tools_over_stdio_mcp(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        await self.pair()
+        ids = {}
+        for name in ("caller", "worker"):
+            native = str(uuid.uuid4())
+            connected = await self.call("connect", name=name, project="swarm", harness="codex", mode="swarm",
+                workspace=self.temp.name, harness_session_id=native, control=True)
+            ids[name] = (native, connected["session"]["registration"]["sessionId"])
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-m", "swarm_client.cli", "--home", str(self.home), "mcp", "--backend", self.origin,
+            "--workspace", self.temp.name, "--harness-session-id", ids["caller"][0]], env=self.environment)
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                tools = {tool.name for tool in (await client.list_tools()).tools}
+                self.assertTrue({"agent_list_sessions", "agent_send_request", "agent_get_result"} <= tools)
+                listed = json.loads((await client.call_tool("agent_list_sessions")).content[0].text)
+                self.assertEqual([x["sessionId"] for x in listed["sessions"]], [ids["worker"][1]])
+                sent = await client.call_tool("agent_send_request", {
+                    "session_id": ids["worker"][1], "prompt": "Summarise the diff", "wait_seconds": 20})
+                self.assertFalse(sent.isError, sent.content)
+                sent = json.loads(sent.content[0].text)
+                self.assertTrue(sent["result"]["done"], sent)
+                self.assertIn("Summarise the diff", sent["result"]["output"])
+                # Prompted locally: nothing is posted to Discord.
+                self.assertIsNone(sent["channelId"])
+                again = json.loads((await client.call_tool("agent_get_result",
+                                                           {"request_id": sent["requestId"]})).content[0].text)
+                self.assertEqual(again["status"], "completed")
 
     async def test_cli_defaults_to_verified_control_and_reports_readiness(self):
         await self.pair()
@@ -913,7 +1054,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 react = "discord_react_to_message"
                 self.assertEqual(set(tools), {"swarm_status", "swarm_disconnect", "discord_get_channel",
                     "discord_read_messages", "discord_send_message", "discord_list_emojis", react}
-                    | WORKSPACE_TOOLS)
+                    | AGENT_TOOLS | WORKSPACE_TOOLS)
                 self.assertTrue(tools[react].annotations.idempotentHint)
                 self.assertTrue(tools["swarm_disconnect"].annotations.destructiveHint)
                 self.assertFalse(tools["swarm_disconnect"].annotations.readOnlyHint)

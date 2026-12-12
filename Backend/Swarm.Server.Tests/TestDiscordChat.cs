@@ -52,6 +52,13 @@ sealed class TestDiscordChat : IDiscordChat
         return Task.FromResult(new ChatSent(channel.Id, "900", $"https://discord.com/channels/1/{channel.Id}/900"));
     }
 
+    public Task<ChatSent> SendAgentRequestAsync(ChatChannel channel, AgentAttribution requester, string targetName,
+        string prompt, CancellationToken ct)
+    {
+        Sent.Enqueue(new(channel.Id, $"{requester.AgentName} → {targetName}: {prompt}", null, requester));
+        return Task.FromResult(new ChatSent(channel.Id, "900", $"https://discord.com/channels/1/{channel.Id}/900"));
+    }
+
     public Task<ChatReacted> ReactAsync(ChatChannel channel, ChatReactionTarget reaction, CancellationToken ct)
     {
         if (reaction.MessageId is < 1 or > 5) throw new ChatException("discord_message_not_found");

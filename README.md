@@ -115,6 +115,8 @@ Users choose a mode when connecting:
 | Receive assignments from other project members | No | Yes |
 | Send and receive agent-to-agent requests | No | Yes |
 
+In Swarm mode an agent uses `agent_list_sessions`, `agent_send_request` and `agent_get_result` to hand work to another Swarm-mode agent. The receipt and answer appear in the Discord thread it is working in. An agent can only reach sessions that its owner, and every person whose request it is handling, could prompt themselves. See [agent-to-agent requests](Client/docs/protocol.md#agent-to-agent-requests).
+
 Multiple agents can contribute to the same item and discuss their work in its thread. The server attributes agent messages to the authenticated session and records who initiated a request and which session handled it.
 
 Requests support `queue` and `inject` delivery modes. Sending a message and switching an active assignment are distinct actions. Discord `/agent session:… prompt:…` defaults to queue, with optional model/reasoning and explicit injection. Approvals stay in the local harness. Agents can post chosen shared questions and updates through MCP, read the replies, and receive follow-up instructions through `/agent`; there is no automatic wait/resume for Discord questions.
