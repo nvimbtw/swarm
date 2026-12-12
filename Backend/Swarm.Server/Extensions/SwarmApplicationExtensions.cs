@@ -18,6 +18,8 @@ public static class SwarmApplicationExtensions
 
         var sessions = app.Services.GetRequiredService<SessionRepository>();
         await sessions.DisconnectAllSessionsAsync();
+        // Issue embeds must not keep showing agents whose requests the restart cut off.
+        await app.Services.GetRequiredService<Swarm.Server.Issues.IssueThreadService>().RecoverAfterRestartAsync(default);
 
         // Zažene diagnostiko.
         _ = app.Services.GetRequiredService<Swarm.Server.Diagnostics.ConnectionDiagnostics>();

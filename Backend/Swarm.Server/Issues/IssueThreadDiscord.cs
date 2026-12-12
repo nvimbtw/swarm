@@ -18,7 +18,8 @@ public sealed record IssueEmbed(string Title, string? Url, string? Description, 
 {
     public const int ToDoColor = 0x8590A2, InProgressColor = 0x1D7AFC, DoneColor = 0x22A06B, DeletedColor = 0xC9372C;
 
-    public static IssueEmbed From(JiraItem item, bool deleted = false)
+    /// <param name="agents">The agent field (who is working on the issue), merged into every render.</param>
+    public static IssueEmbed From(JiraItem item, bool deleted = false, IssueEmbedField? agents = null)
     {
         string Or(string? value, string fallback) => string.IsNullOrWhiteSpace(value) ? fallback : value;
         var fields = new List<IssueEmbedField>
@@ -30,6 +31,7 @@ public sealed record IssueEmbed(string Title, string? Url, string? Description, 
             new("Epic", item.Parent is { } parent
                 ? Clip(parent.Summary is { Length: > 0 } s ? $"{parent.Key}: {s}" : parent.Key, 1024) : "—", Inline: false)
         };
+        if (agents is not null) fields.Add(agents);
         int color = deleted ? DeletedColor : item.StatusCategory switch
         {
             "Done" => DoneColor,
