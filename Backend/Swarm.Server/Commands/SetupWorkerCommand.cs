@@ -5,7 +5,7 @@ using Swarm.Server.Connections;
 
 namespace DiscordBot.Commands;
 
-[SlashCommand("setup-worker", "Choose the default session that /work sends prompts to")]
+[SlashCommand("setup-worker", "Choose the default session that @swarm mentions send prompts to")]
 public sealed class SetupWorkerCommand(SessionRegistry sessions, WorkerDefaults defaults)
     : ApplicationCommandModule<ApplicationCommandContext>
 {
@@ -27,7 +27,7 @@ public sealed class SetupWorkerCommand(SessionRegistry sessions, WorkerDefaults 
         }
         await defaults.SetAsync(user, Context.Channel.Id, scope, selected.SessionId);
         await ReplyAsync($"Default worker {Where(scope)} is now `{WorkerDefaults.Safe(selected.Name)}`. " +
-            "`/work` sends prompts to it." + (scope == WorkerScope.Here
+            "Mention `@swarm` with a prompt to send it there." + (scope == WorkerScope.Here
                 ? " It takes precedence over your personal default in this channel."
                 : " A default set for a specific channel or thread takes precedence."));
     }
@@ -43,7 +43,7 @@ public sealed class SetupWorkerCommand(SessionRegistry sessions, WorkerDefaults 
         string Line(string label, Swarm.Server.Db.Repositories.WorkerDefaultEntry? entry, bool used) => entry is null
             ? $"• **{label}:** not set"
             : $"• **{label}:** `{WorkerDefaults.Safe(entry.SessionName)}` ({descriptions[entry.SessionId]})" +
-              (used ? " ← used by `/work`" : "");
+              (used ? " ← used by `@swarm`" : "");
         await ReplyAsync(string.Join('\n',
             "Your default workers:",
             Line("Here (this channel)", here, here is not null),
