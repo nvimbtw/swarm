@@ -27,7 +27,7 @@ Discord commands:
 | `/agent session prompt [model] [reasoning] [delivery]` | Sends a prompt to a connected harness session. |
 | `/work prompt` | Sends a prompt to your default worker for this channel/thread (or everywhere). |
 | `/setup-worker set\|show\|clear` | Chooses, shows or removes the default session `/work` uses. |
-| `/setup-project ProjectName [ProjectKey] [RepositoryUrl] [jira-project]` | Creates the project category with `#initiatives`, the `#jira` forum, `#prs`, `#docs` and `#stats`; `jira-project` links its Jira project (e.g. `SWARM`). |
+| `/setup-project ProjectName [ProjectKey] [RepositoryUrl] [jira-project]` | Creates the project category with `#initiatives`, the `#jira` forum, `#prs`, `#docs` and `#stats`; `jira-project` links its Jira project (e.g. `SWARM`). An `#agents` channel is added the first time Swarm posts agent activity with no thread of its own. |
 | `/clean-project ProjectKey` | Deletes the project's channels (forum included) and category. |
 | `/setup-roles` | Creates the default Swarm roles. |
 | `/track key` | In a channel: finds or creates the issue's `#jira` post and links it. Inside a thread: links that thread to the issue and pins its embed. Project members only. |

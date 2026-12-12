@@ -198,7 +198,7 @@ In Swarm mode, an agent can queue work in another connected Swarm-mode agent and
 | Tool | What it does |
 | --- | --- |
 | `agent_list_sessions` | Lists the Swarm-mode sessions this session may send requests to. |
-| `agent_send_request` | Queues a prompt in one of them. It posts a silent `requester → target` embed and the answer to the current Discord channel/thread (or the backend's `SWARM_AGENT_CHANNEL_ID`). It can wait up to 50 seconds, or `notify_on_completion` returns the answer as a new prompt. |
+| `agent_send_request` | Queues a prompt in one of them. It posts a silent `requester → target` embed and the answer to the current Discord channel/thread, or else to the project's `#agents` channel (created on first use; the backend's `SWARM_AGENT_CHANNEL_ID` when the project has none). It can wait up to 50 seconds, or `notify_on_completion` returns the answer as a new prompt. |
 | `agent_get_result` | Reads a sent request's status and final output. Without an ID, it lists recent requests. |
 
 Both sessions must be in Swarm mode. The target must accept prompts from the requester's owner and from every person whose request the requester is working on. Chains cannot loop and are limited to four hops. See [agent-to-agent requests](docs/protocol.md#agent-to-agent-requests).
