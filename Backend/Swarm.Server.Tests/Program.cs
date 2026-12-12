@@ -118,6 +118,7 @@ Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be dis
 Check(commandNames.Contains("work"), "Work command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 Check(commandNames.Contains("track"), "Track command must be discoverable");
+Check(commandNames.Contains("digest"), "Digest command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -258,6 +259,7 @@ await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
 await AgentChannelChecks.RunAsync();
+await DigestChecks.RunAsync();
 
 sealed class TestClock : TimeProvider
 {

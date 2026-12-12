@@ -67,6 +67,13 @@ public static class SwarmServiceExtensions
         services.AddSingleton<IDiscordChat, DiscordChatClient>();
         services.AddSingleton<DiscordChatService>();
 
+        // Daily team digest in each project's #agents channel, and /digest on demand.
+        services.AddSingleton(Swarm.Server.Digest.DigestOptions.From(configuration));
+        services.AddSingleton<Swarm.Server.Digest.DigestRepository>();
+        services.AddSingleton<Swarm.Server.Digest.IDigestDiscord, Swarm.Server.Digest.DigestDiscordClient>();
+        services.AddSingleton<Swarm.Server.Digest.DigestService>();
+        services.AddHostedService<Swarm.Server.Digest.DigestWorker>();
+
         // Discord publisher.
         services.AddSingleton<AgentDiscordPublisher>();
         services.AddSingleton<IAgentEventSink>(s =>
