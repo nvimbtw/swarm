@@ -27,7 +27,7 @@ public enum SpawnDefault
     [SlashCommandChoice(Name = "no")] No
 }
 
-public sealed class SpawnCommand(AgentSpawner spawner, AgentRouter agents, WorkerDefaults defaults,
+public sealed class SpawnCommand(AgentSpawner spawner, AgentPromptDelivery prompts, WorkerDefaults defaults,
     ILogger<SpawnCommand> logger) : ApplicationCommandModule<ApplicationCommandContext>
 {
     [SlashCommand("spawn", "Start a new agent conversation on your machine and connect it to Swarm")]
@@ -104,32 +104,31 @@ public sealed class SpawnCommand(AgentSpawner spawner, AgentRouter agents, Worke
         }
 
         var summary = Summary(outcome, request.Path) + "\n" + defaultLine;
-        var receipt = await ModifyResponseAsync(message =>
+        if (Blank(prompt) is not { } initial)
         {
-            message.Content = summary + (Blank(prompt) is null ? "" : "\nSending the first prompt…");
-            message.Embeds = Blank(prompt) is { } first ? [AgentMessagePresentation.PromptReceipt(outcome.Name, first)] : [];
-            message.AllowedMentions = AllowedMentionsProperties.None;
-        });
-        if (Blank(prompt) is not { } initial) return;
-
-        // The same delivery path as /agent: AgentRouter rechecks access and its sink posts the result
-        // as a reply to this message, with the attribution footer.
-        string status;
-        try
-        {
-            var result = await agents.SubmitAsync(new(user, Context.Channel.Id, PromptMessageId: receipt.Id),
-                new(outcome.SessionId, initial));
-            status = result.Status == "queued"
-                ? $"First prompt queued. Request `{result.RequestId}`. The result will be posted in this channel."
-                : $"First prompt, request `{result.RequestId}`: " + AgentMessagePresentation.ResultText(
-                    new(result.RequestId, outcome.SessionId, result.Status, Error: result.Error));
+            await ModifyResponseAsync(message =>
+            {
+                message.Content = summary;
+                message.AllowedMentions = AllowedMentionsProperties.None;
+            });
+            return;
         }
-        catch (AgentRequestException error) { status = $"Could not confirm delivery of the first prompt: {error.Message}"; }
-        await ModifyResponseAsync(message =>
-        {
-            message.Content = summary + "\n" + status;
-            message.AllowedMentions = AllowedMentionsProperties.None;
-        });
+
+        // The /agent and @swarm delivery path: this message becomes the prompt receipt, AgentRouter rechecks
+        // access, and its sink posts the result as a reply to it with the attribution footer.
+        await prompts.DeliverAsync(new(
+                async (content, receipt) => (await ModifyResponseAsync(message =>
+                {
+                    message.Content = summary + "\n" + content;
+                    message.Embeds = [receipt];
+                    message.AllowedMentions = AllowedMentionsProperties.None;
+                })).Id,
+                content => ModifyResponseAsync(message =>
+                {
+                    message.Content = summary + "\nFirst prompt: " + content;
+                    message.AllowedMentions = AllowedMentionsProperties.None;
+                })),
+            user, Context.Channel.Id, outcome.Session!, initial);
 
         async Task<string> SetDefault(WorkerScope scope, string where)
         {

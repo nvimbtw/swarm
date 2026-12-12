@@ -112,7 +112,7 @@ static class SpawnChecks
         Check((await registry.AvailableAsync("owner")).Any(x => x.SessionId == sessionId),
             "The spawned session is in the owner's pickers");
 
-        // Default worker: the same store /setup-worker uses, so /work resolves to the new agent.
+        // Default worker: the same store /setup-worker uses, so @swarm resolves to the new agent.
         await defaults.SetAsync("owner", 555, WorkerScope.Here, outcome.SessionId);
         var resolved = await defaults.ResolveAsync("owner", 555);
         Check(resolved is { Status: WorkerResolutionStatus.Ready } && resolved.Session!.SessionId == sessionId,

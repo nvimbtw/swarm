@@ -85,7 +85,19 @@ Solo permits only the paired Discord owner. Swarm also permits active members of
 
 `/agent` creates a public receipt containing the full prompt and selected agent before delivery. Results reply to that receipt and include an “In response to” excerpt, so the conversation stays understandable even if the receipt is later deleted. The receipt ID is also included in the native prompt for explicit MCP replies.
 
-`/setup-worker set session:… scope:here|everywhere` saves a default session for `/work prompt:…`: `here` is the current channel or thread, `everywhere` is your personal default. `/setup-worker show` lists both and `/setup-worker clear scope:…` removes one (replies are private). `/work` uses the channel/thread default first, then the personal one, and otherwise behaves exactly like `/agent` with that session. An offline or no-longer-usable default is reported and nothing is sent; `/work` never falls back to another session, including from an offline channel default to the personal default. Defaults follow the stable session ID, so they survive reconnects.
+### `@swarm` mentions
+
+Mention the bot with a prompt in any channel or thread, e.g. `@swarm ayo claude what are you doing?`. The mention is stripped and the rest is sent like `/agent` (queue delivery, same access rules, same public receipt and threaded result), but without picking a session:
+
+- **Reply to an agent's message** (its result post or its `/agent`/`@swarm` receipt) and the prompt goes to *that* agent. The session is read only from the footer of a message the bot itself posted. If you may not prompt that agent, or it is offline, you get a short reply saying so and nothing is sent anywhere else.
+- **Otherwise** it goes to your default worker for this channel/thread, then to your personal default. An offline or no-longer-usable default is reported and nothing is sent; Swarm never falls back to another session, including from an offline channel default to the personal default.
+- **Replying to any message** adds it to the prompt as context: author, text (plus embed title/description for bot messages) and attachment links. Links to attachments on your own message are included too. The prompt stays within 4,000 characters: the quoted context is shortened first, then its attachment links are dropped; your own text is never cut (an over-long message is refused).
+- Only an explicit mention counts: a reply that merely pings the bot, `@everyone`/`@here`, role mentions, bots and webhooks are ignored. A bare mention gets a short help reply.
+- Every reply from the bot is silent (no notifications, no mentions). Discord sends the text of a message that mentions the bot without the Message Content intent; quoting a *human* message you replied to needs the portal's **Message Content Intent** plus `Discord__ReadMessageContent=true` on the backend (see [Give the harness Discord MCP tools](#give-the-harness-discord-mcp-tools)); otherwise only its author may be visible and the context says it has no readable text. Agent posts and receipts are the bot's own and are always readable.
+
+`/setup-worker set session:… scope:here|everywhere` saves the default session `@swarm` uses: `here` is the current channel or thread, `everywhere` is your personal default. `/setup-worker show` lists both and `/setup-worker clear scope:…` removes one (replies are private). Defaults follow the stable session ID, so they survive reconnects.
+
+`/workers` privately lists who has which default worker in the current channel/thread (session, harness, model, machine, online/offline) and your own personal default. Defaults that point at sessions you couldn't prompt yourself are left out entirely, so the list reveals nothing `/agent` wouldn't.
 
 ### Start a new conversation with `/spawn`
 
@@ -104,7 +116,7 @@ Solo permits only the paired Discord owner. Swarm also permits active members of
 | `machine` | Needed only when you have several connected machines; autocomplete lists only yours. |
 | `mode` | `solo` (default) or `swarm`, as for `connect`. |
 | `prompt` | Optional first message, up to 4,000 characters. It is delivered through the normal `/agent` path, so its result is posted as a reply in the channel. |
-| `default` | `here` (default) makes the new agent your `/work` default for this channel or thread, `everywhere` your personal default, `no` leaves defaults alone. |
+| `default` | `here` (default) makes the new agent your `@swarm` default worker for this channel or thread, `everywhere` your personal default, `no` leaves defaults alone. |
 | `name`, `project` | Optional. Defaults: `<folder>-<harness>` (or the folder's saved `session_name_prefix`) and the folder's saved project label from `.swarm/config.json`, else the folder name. |
 
 The reply is a quiet public message (no notification, no mentions) naming the agent, harness, model, machine and folder, its mode and project, whether it became the default, and its MCP state. Errors are private and carry a code, such as `spawn_path_not_found`, `t3_path_not_in_a_t3_project` or `choose_a_machine`. If a conversation was started but could not be connected, the error says so: check the machine before retrying, because Swarm never starts a second one for the same request.
@@ -225,7 +237,7 @@ In Swarm mode, an agent can queue work in another connected Swarm-mode agent and
 | Tool | What it does |
 | --- | --- |
 | `agent_list_sessions` | Lists the Swarm-mode sessions this session may send requests to. |
-| `agent_send_request` | Queues a prompt in one of them. It posts a silent `requester → target` embed and the answer to the current Discord channel/thread (or the backend's `SWARM_AGENT_CHANNEL_ID`). It can wait up to 50 seconds, or `notify_on_completion` returns the answer as a new prompt. |
+| `agent_send_request` | Queues a prompt in one of them. It posts a silent `requester → target` embed and the answer to the current Discord channel/thread, or else to the project's `#agents` channel (created on first use; the backend's `SWARM_AGENT_CHANNEL_ID` when the project has none). It can wait up to 50 seconds, or `notify_on_completion` returns the answer as a new prompt. |
 | `agent_get_result` | Reads a sent request's status and final output. Without an ID, it lists recent requests. |
 
 Both sessions must be in Swarm mode. The target must accept prompts from the requester's owner and from every person whose request the requester is working on. Chains cannot loop and are limited to four hops. See [agent-to-agent requests](docs/protocol.md#agent-to-agent-requests).

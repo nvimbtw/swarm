@@ -57,6 +57,9 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<WorkerDefaults>();
     builder.Services.AddSingleton<AgentSpawner>();
     builder.Services.AddSingleton<AgentDelegation>();
+    // Host projects have no Discord category, so no #agents channel is ever created here.
+    builder.Services.AddSingleton(new Swarm.Server.Issues.ProjectAgentChannel(hostDatabase.Database,
+        new FakeIssueDiscord(), Microsoft.Extensions.Logging.Abstractions.NullLogger<Swarm.Server.Issues.ProjectAgentChannel>.Instance));
     builder.Services.AddSingleton(AgentDelegationOptions.From(builder.Configuration));
     builder.Services.AddSingleton<TestDiscordChat>();
     builder.Services.AddSingleton<IDiscordChat>(s => s.GetRequiredService<TestDiscordChat>());
@@ -133,7 +136,8 @@ Check(commandNames.Contains("ping"), "Ping command must be discoverable");
 Check(commandNames.Contains("swarm-pair"), "Pairing command must be discoverable");
 Check(commandNames.Contains("agent"), "Agent command must be discoverable");
 Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be discoverable");
-Check(commandNames.Contains("work"), "Work command must be discoverable");
+Check(!commandNames.Contains("work"), "/work is replaced by @swarm mentions");
+Check(commandNames.Contains("workers"), "Workers command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 Check(commandNames.Contains("track"), "Track command must be discoverable");
 Check(commandNames.Contains("spawn"), "Spawn command must be discoverable");
@@ -276,7 +280,9 @@ await SessionLifecycleChecks.RunAsync();
 await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
 await SpawnChecks.RunAsync();
+await SwarmMentionChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
+await AgentChannelChecks.RunAsync();
 
 sealed record TestSpawn(SpawnRequest Request, string? Machine = null, ulong? DefaultChannelId = null);
 

@@ -61,11 +61,17 @@ public static class SwarmServiceExtensions
         services.AddSingleton<SessionRegistry>();
         services.AddSingleton<AgentRouter>();
         services.AddSingleton<AgentDelegation>();
+        services.AddSingleton<ProjectAgentChannel>();
         services.AddSingleton(AgentDelegationOptions.From(configuration));
         services.AddSingleton<WorkerDefaults>();
         services.AddSingleton<AgentSpawner>();
         services.AddSingleton<IDiscordChat, DiscordChatClient>();
         services.AddSingleton<DiscordChatService>();
+
+        // One delivery path for /agent and @swarm mentions.
+        services.AddSingleton<AgentPromptDelivery>();
+        services.AddSingleton<IMentionDiscord, DiscordMentionClient>();
+        services.AddSingleton<SwarmMentionService>();
 
         // Discord publisher.
         services.AddSingleton<AgentDiscordPublisher>();
@@ -78,10 +84,14 @@ public static class SwarmServiceExtensions
         services
             .AddDiscordGateway(options =>
             {
+                // GuildMessages delivers @swarm mentions. Discord includes the text of messages that mention the
+                // bot without the privileged MessageContent intent; that intent only adds other replied-to text.
+                options.Intents = (options.Intents ?? NetCord.Gateway.GatewayIntents.AllNonPrivileged)
+                    | NetCord.Gateway.GatewayIntents.GuildMessages;
                 if (configuration.GetValue<bool>("Discord:ReadMessageContent"))
-                    options.Intents = (options.Intents ?? NetCord.Gateway.GatewayIntents.AllNonPrivileged)
-                        | NetCord.Gateway.GatewayIntents.MessageContent;
+                    options.Intents |= NetCord.Gateway.GatewayIntents.MessageContent;
             })
+            .AddGatewayHandler<SwarmMentionGatewayHandler>()
             .AddApplicationCommands<
                 NetCord.ApplicationCommandInteraction,
                 NetCord.Services.ApplicationCommands.ApplicationCommandContext,

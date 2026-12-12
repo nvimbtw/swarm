@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using Swarm.Server.Classi;
 using Swarm.Server.Db.Repositories;
+using Swarm.Server.Issues;
 
 namespace Swarm.Server.Connections;
 
@@ -11,7 +12,8 @@ public sealed record AgentToolRequest(Guid SessionId, Guid? TargetSessionId = nu
 
 /// <summary>
 /// Where agent requests are announced when neither the tool call nor the requester's current Discord request
-/// names a channel (SWARM_AGENT_CHANNEL_ID or Swarm:AgentChannelId). 0 posts nothing in that case.
+/// names a channel and the requester's project has no #agents channel (SWARM_AGENT_CHANNEL_ID or
+/// Swarm:AgentChannelId). 0 posts nothing in that case.
 /// </summary>
 public sealed record AgentDelegationOptions(ulong FallbackChannelId)
 {
@@ -27,7 +29,7 @@ public sealed record AgentDelegationOptions(ulong FallbackChannelId)
 /// session that person may not prompt. Delivery, results and Discord publication reuse <see cref="AgentRouter"/>.
 /// </summary>
 public sealed class AgentDelegation(SessionRegistry registry, AgentRouter router, WorkRequestRepository data,
-    IDiscordChat discord, AgentDelegationOptions options)
+    IDiscordChat discord, AgentDelegationOptions options, ProjectAgentChannel agentsChannel)
 {
     /// <summary>Agent hops allowed below the person who started a chain.</summary>
     public const int MaxDepth = 4;
@@ -113,7 +115,7 @@ public sealed class AgentDelegation(SessionRegistry registry, AgentRouter router
 
         bool fallback = request.ChannelId is null && context.ParentChannel == 0;
         ulong channelId = request.ChannelId is not null ? ParseId(request.ChannelId)
-            : fallback ? options.FallbackChannelId : context.ParentChannel;
+            : fallback ? await FallbackChannelAsync(requester, ct) : context.ParentChannel;
         ChatChannel? channel = null;
         ChatSent? receipt = null;
         if (channelId != 0)
@@ -248,6 +250,11 @@ public sealed class AgentDelegation(SessionRegistry registry, AgentRouter router
         }
         catch { /* The requesting agent gets the error code either way. */ }
     }
+
+    /// <summary>The requester's project #agents channel (created on first use), else the configured channel.</summary>
+    private async Task<ulong> FallbackChannelAsync(RegisteredSession requester, CancellationToken ct) =>
+        await agentsChannel.ResolveAsync(requester.ProjectId, ct) is var project and not 0
+            ? project : options.FallbackChannelId;
 
     private static void RequireSwarm(RegisteredSession session)
     {
