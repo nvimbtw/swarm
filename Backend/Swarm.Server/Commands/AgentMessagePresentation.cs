@@ -84,11 +84,30 @@ public static class AgentMessagePresentation
         }]
     };
 
-    public static EmbedProperties PromptReceipt(string agentName, string prompt) => new()
+    /// <summary>
+    /// The public receipt for a prompt. Its footer names the target session, so replying to the receipt with
+    /// <c>@swarm</c> reaches the same agent (see <see cref="SessionFromFooter"/>).
+    /// </summary>
+    public static EmbedProperties PromptReceipt(string agentName, string prompt, Guid? sessionId = null) => new()
     {
         Title = $"Request to {Label(agentName, 80)}",
-        Description = prompt
+        Description = prompt,
+        Footer = sessionId is { } id ? new EmbedFooterProperties { Text = $"Session: {id}" } : null
     };
+
+    /// <summary>
+    /// The session named by a Swarm attribution or receipt footer (<c>Session: &lt;guid&gt;</c> at a line start).
+    /// Only meaningful on messages the bot itself authored: anyone else can type the same text.
+    /// </summary>
+    public static Guid? SessionFromFooter(string? footer)
+    {
+        if (string.IsNullOrEmpty(footer)) return null;
+        foreach (var line in footer.Split('\n'))
+            if (line.StartsWith("Session: ", StringComparison.Ordinal) && line.Length >= 45 &&
+                Guid.TryParseExact(line.AsSpan(9, 36), "D", out var id))
+                return id;
+        return null;
+    }
 
     public static string ResultText(AgentEvent update)
     {
