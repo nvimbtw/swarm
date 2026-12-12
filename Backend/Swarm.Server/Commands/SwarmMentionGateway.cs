@@ -10,7 +10,8 @@ namespace DiscordBot.Commands;
 /// REST, the connector's acknowledgment) never holds up other gateway events.
 /// </summary>
 public sealed class SwarmMentionGatewayHandler(GatewayClient client, SwarmMentionService mentions,
-    ILogger<SwarmMentionGatewayHandler> logger) : IMessageCreateGatewayHandler
+    Swarm.Server.Questions.QuestionService questions, ILogger<SwarmMentionGatewayHandler> logger)
+    : IMessageCreateGatewayHandler
 {
     // Enough for a busy channel; further mentions wait their turn instead of piling onto Discord and the connector.
     private static readonly SemaphoreSlim Concurrency = new(8, 8);
@@ -24,7 +25,13 @@ public sealed class SwarmMentionGatewayHandler(GatewayClient client, SwarmMentio
         _ = Task.Run(async () =>
         {
             await Concurrency.WaitAsync();
-            try { await mentions.HandleAsync(mention, botId); }
+            try
+            {
+                // Replies to a question message belong to QuestionReplyGatewayHandler (they are answers).
+                if (Swarm.Server.Questions.QuestionService.MayBeAnswer(mention, botId) &&
+                    await questions.IsQuestionMessageAsync(mention.ReplyToMessageId!.Value)) return;
+                await mentions.HandleAsync(mention, botId);
+            }
             catch (Exception error)
             {
                 logger.LogWarning("Could not handle @swarm mention {MessageId} ({ErrorType}).",

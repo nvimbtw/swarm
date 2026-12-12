@@ -602,6 +602,56 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                                            {"request_id": sent["requestId"]})).content[0].text)
                 self.assertEqual(again["status"], "completed")
 
+    async def test_ask_question_over_stdio_mcp_and_resume_on_the_answer(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        await self.pair()
+        native = str(uuid.uuid4())
+        connected = await self.call("connect", name="asker", project="swarm", harness="codex", mode="swarm",
+            workspace=self.temp.name, harness_session_id=native, control=True)
+        session_id = connected["session"]["registration"]["sessionId"]
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-m", "swarm_client.cli", "--home", str(self.home), "mcp", "--backend", self.origin,
+            "--workspace", self.temp.name, "--harness-session-id", native], env=self.environment)
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                self.assertIn("discord_ask_question", tools)
+                self.assertIn("new prompt", tools["discord_ask_question"].description.lower())
+                # Prompted locally: the question goes to the project's #agents channel, which the fake
+                # chat service doesn't let the owner post in, so nothing is posted.
+                local = await client.call_tool("discord_ask_question", {"question": "Anyone?"})
+                self.assertTrue(local.isError)
+                self.assertIn("discord_access_denied", local.content[0].text)
+                too_many = await client.call_tool("discord_ask_question", {
+                    "question": "Pick", "options": ["1", "2", "3", "4", "5", "6"], "channel_id": "123"})
+                self.assertTrue(too_many.isError)
+                asked = await client.call_tool("discord_ask_question", {
+                    "question": "OAuth or passwords?", "options": ["OAuth", "Passwords"], "channel_id": "123"})
+                self.assertFalse(asked.isError, asked.content)
+                asked = json.loads(asked.content[0].text)
+        self.assertEqual((asked["status"], asked["channelId"]), ("open", "123"), asked)
+        async with self.http.get(self.origin + "/test/questions") as response:
+            posted = (await response.json())[-1]
+        self.assertEqual((posted["questionId"], posted["sessionId"], posted["options"]),
+                         (asked["questionId"], session_id, ["OAuth", "Passwords"]))
+
+        # A project member answers; the agent is prompted with the answer and its result is published.
+        async with self.http.post(f"{self.origin}/test/question/{asked['questionId']}/answer/other-user",
+                                  data="Use OAuth") as response:
+            answered = await response.json()
+        self.assertTrue(answered["accepted"], answered)
+        done = (await self.wait_for_events(lambda x: x["sessionId"] == session_id and x["status"] == "completed"))[0]
+        self.assertIn(f"to your question {asked['questionId']}; answered by Discord user other-user", done["output"])
+        self.assertIn(f"[Swarm answer to question {asked['questionId']} from other-user] Use OAuth", done["output"])
+        self.assertIn("> OAuth or passwords?", done["output"])
+        async with self.http.post(f"{self.origin}/test/question/{asked['questionId']}/answer/discord-test-owner",
+                                  data="Passwords") as response:
+            self.assertIn("already answered", (await response.json())["message"])
+
     async def test_cli_defaults_to_verified_control_and_reports_readiness(self):
         await self.pair()
         thread_id = str(uuid.uuid4())
@@ -1168,7 +1218,7 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
                 react = "discord_react_to_message"
                 self.assertEqual(set(tools), {"swarm_status", "swarm_disconnect", "discord_get_channel",
-                    "discord_read_messages", "discord_send_message", "discord_list_emojis", react}
+                    "discord_read_messages", "discord_send_message", "discord_list_emojis", "discord_ask_question", react}
                     | AGENT_TOOLS | WORKSPACE_TOOLS)
                 self.assertTrue(tools[react].annotations.idempotentHint)
                 self.assertTrue(tools["swarm_disconnect"].annotations.destructiveHint)

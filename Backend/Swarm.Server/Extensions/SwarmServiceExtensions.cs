@@ -12,6 +12,9 @@ using Swarm.Server.Issues;
 using Swarm.Server.Db.Repositories;
 using Swarm.Server.Diagnostics;
 using DiscordBot.Commands;
+using NetCord.Hosting.Services.ComponentInteractions;
+using NetCord.Services.ComponentInteractions;
+using Swarm.Server.Questions;
 
 namespace Swarm.Server.Extensions;
 
@@ -80,6 +83,12 @@ public static class SwarmServiceExtensions
         services.AddSingleton<IMentionDiscord, DiscordMentionClient>();
         services.AddSingleton<SwarmMentionService>();
 
+        // Ask-and-wait: questions posted by agents and answered from Discord.
+        services.AddSingleton<QuestionRepository>();
+        services.AddSingleton(QuestionOptions.From(configuration));
+        services.AddSingleton<IQuestionDiscord, QuestionDiscordClient>();
+        services.AddSingleton<QuestionService>();
+        services.AddHostedService<QuestionExpiryWorker>();
         // Daily team digest in each project's #agents channel, and /digest on demand.
         services.AddSingleton(Swarm.Server.Digest.DigestOptions.From(configuration));
         services.AddSingleton<Swarm.Server.Digest.DigestRepository>();
@@ -106,10 +115,14 @@ public static class SwarmServiceExtensions
                     options.Intents |= NetCord.Gateway.GatewayIntents.MessageContent;
             })
             .AddGatewayHandler<SwarmMentionGatewayHandler>()
+            .AddGatewayHandler<QuestionReplyGatewayHandler>()
             .AddApplicationCommands<
                 NetCord.ApplicationCommandInteraction,
                 NetCord.Services.ApplicationCommands.ApplicationCommandContext,
-                NetCord.Services.ApplicationCommands.AutocompleteInteractionContext>();
+                NetCord.Services.ApplicationCommands.AutocompleteInteractionContext>()
+            // Question buttons and the answer modal; their modules are added with the commands' assembly.
+            .AddComponentInteractions<NetCord.ButtonInteraction, ButtonInteractionContext>()
+            .AddComponentInteractions<NetCord.ModalInteraction, ModalInteractionContext>();
 
         // Omejitev zahtev za pairing.
         services.AddRateLimiter(options =>

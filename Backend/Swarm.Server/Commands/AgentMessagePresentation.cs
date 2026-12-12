@@ -61,7 +61,7 @@ public static class AgentMessagePresentation
         };
     }
 
-    private static string Footer(AgentAttribution agent, ulong channelId, Context context)
+    public static string Footer(AgentAttribution agent, ulong channelId, Context context)
     {
         string location = context.IsThread switch { true => "Thread", false => "Channel", null => "Channel/thread" };
         return $"Agent: {Label(agent.AgentName, 80)} · Owner: {Label(context.OwnerName, 100)} ({agent.OwnerId})\n" +

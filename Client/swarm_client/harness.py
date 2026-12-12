@@ -59,6 +59,11 @@ def prompt_text(request):
     elif kind == "result":
         source = (f"[Swarm agent result {request['requestId']}, returned by {requester}]\n"
                   "An agent request you sent has finished. Continue the work it was part of.\n")
+    elif kind == "answer":
+        source = (f"[Swarm answer {request['requestId']} to your question {request.get('questionId', '')}; "
+                  f"answered by Discord user {request['senderId']}]\n"
+                  "A teammate answered a question you asked with discord_ask_question. Continue the work it was "
+                  "about; your final answer is posted under the question.\n")
     else:
         source = f"[Swarm Discord request {request['requestId']}; sender {request['senderId']}]\n"
     if request.get("channelId") and request["channelId"] != "0":

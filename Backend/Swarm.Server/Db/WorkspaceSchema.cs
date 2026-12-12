@@ -9,6 +9,8 @@ namespace Swarm.Server.Db;
 /// Discord thread (a #jira forum post or a thread linked with /track) and the embed that mirrors it.
 /// IssueTouch records each Jira issue an agent session created or updated through the MCP tools, and
 /// ProjectDigest the last day whose digest was posted to the project's #agents channel.
+/// Question holds ask-and-wait questions: the asking session, the request it was handling (if any), where it was
+/// posted, and the first answer with who gave it and which request delivered it.
 /// </summary>
 public static class WorkspaceSchema
 {
@@ -16,6 +18,7 @@ public static class WorkspaceSchema
     {
         using var transaction = connection.BeginTransaction();
         await DatabaseMigration.DropLegacyTrackerAsync(connection, transaction);
+        await DatabaseMigration.RebuildQuestionAsync(connection, transaction);
         await DatabaseQueries.ExecuteAsync(connection, transaction, Sql, default);
         await AddColumn("Server", "Name", "TEXT NOT NULL DEFAULT ''");
         await AddColumn("Session", "WorkspaceProjectID", "INTEGER REFERENCES Project(ID)");
@@ -74,10 +77,13 @@ public static class WorkspaceSchema
             FOREIGN KEY(DocumentID, RevisionNo) REFERENCES DocumentRevision(DocumentID, RevisionNo)
         );
         CREATE TABLE IF NOT EXISTS Question (
-            ID INTEGER PRIMARY KEY, RequestID TEXT NOT NULL REFERENCES WorkRequest(ID),
-            ThreadID INTEGER NOT NULL REFERENCES Thread(ID), DiscordMessageID TEXT UNIQUE,
-            Text TEXT NOT NULL, State TEXT NOT NULL, AnsweredByMemberID INTEGER REFERENCES Member(ID),
-            AnswerReference TEXT, CreatedAt TEXT NOT NULL, AnsweredAt TEXT
+            ID INTEGER PRIMARY KEY, SessionID TEXT NOT NULL REFERENCES Session(ID),
+            RequestID TEXT REFERENCES WorkRequest(ID), ThreadID INTEGER REFERENCES Thread(ID),
+            DiscordChannelID TEXT NOT NULL, DiscordMessageID TEXT UNIQUE,
+            Text TEXT NOT NULL, Options TEXT, State TEXT NOT NULL,
+            AnsweredByUserID INTEGER REFERENCES "User"(ID), AnsweredByMemberID INTEGER REFERENCES Member(ID),
+            Answer TEXT, AnswerReference TEXT, AnswerRequestID TEXT REFERENCES WorkRequest(ID),
+            CreatedAt TEXT NOT NULL, ExpiresAt TEXT NOT NULL, AnsweredAt TEXT
         );
         CREATE TABLE IF NOT EXISTS IssueThread (
             ProjectID INTEGER NOT NULL REFERENCES Project(ID), JiraIssueKey TEXT NOT NULL, JiraIssueID TEXT,
@@ -97,5 +103,7 @@ public static class WorkspaceSchema
         CREATE INDEX IF NOT EXISTS IX_Document_Project ON Document(ProjectID, DeletedAt, ID);
         CREATE INDEX IF NOT EXISTS IX_IssueThread_JiraIssue ON IssueThread(JiraIssueID);
         CREATE INDEX IF NOT EXISTS IX_WorkRequest_Thread ON WorkRequest(ThreadID);
+        CREATE INDEX IF NOT EXISTS IX_Question_Session ON Question(SessionID, State);
+        CREATE INDEX IF NOT EXISTS IX_Question_Open ON Question(State, ExpiresAt);
         """;
 }

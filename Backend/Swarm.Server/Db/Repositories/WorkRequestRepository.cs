@@ -31,7 +31,8 @@ public sealed class WorkRequestRepository(DatabaseService database)
             ("$reasoning", (object?)request.Reasoning ?? DBNull.Value),
             ("$requesterSession", (object?)request.Requester?.SessionId.ToString() ?? DBNull.Value),
             ("$parent", (object?)request.Requester?.ParentRequestId?.ToString() ?? DBNull.Value),
-            ("$kind", request.Requester is null ? "agent.submit" : "agent." + request.Requester.Kind));
+            ("$kind", request.Requester is not null ? "agent." + request.Requester.Kind
+                : request.Kind is { } kind ? "agent." + kind : "agent.submit"));
 
         transaction.Commit();
     }
