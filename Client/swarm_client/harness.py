@@ -7,6 +7,19 @@ class HarnessError(RuntimeError):
     pass
 
 
+class StartedConversationError(HarnessError):
+    """A new conversation exists in the harness, but Swarm could not finish connecting it."""
+
+
+# /spawn: T3 cannot start a thread without a message, so a new T3 thread receives this first.
+# A /spawn prompt follows as an ordinary Swarm request, so its result is posted like /agent.
+SPAWN_OPENER = (
+    "This conversation was started from Discord with Swarm /spawn. Call the swarm_status tool once to "
+    "confirm the Swarm connection (if it reports the session as missing, wait a few seconds and call it "
+    "once more), then reply in one short line that you are ready. Do not start any other work: "
+    "wait for instructions.")
+
+
 EmitUpdate = Callable[[dict], Awaitable[None]]
 
 IDENTITY_ENV = {

@@ -74,13 +74,13 @@ class CodexRpc:
             except (aiohttp.ClientError, OSError):
                 raise CodexError("codex_connection_lost") from None
 
-    async def call(self, method, params):
+    async def call(self, method, params, timeout=8):
         request_id = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
         self.pending[request_id] = future
         try:
             await self.write({"id": request_id, "method": method, "params": params})
-            return await asyncio.wait_for(future, 8)
+            return await asyncio.wait_for(future, timeout)
         except TimeoutError:
             # A mutating request may have arrived. The caller must not replay it.
             raise CodexError("delivery_unknown") from None

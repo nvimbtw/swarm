@@ -53,6 +53,9 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<TestAgentSink>();
     builder.Services.AddSingleton<IAgentEventSink>(s => s.GetRequiredService<TestAgentSink>());
     builder.Services.AddSingleton<AgentRouter>();
+    builder.Services.AddSingleton<WorkerDefaultRepository>();
+    builder.Services.AddSingleton<WorkerDefaults>();
+    builder.Services.AddSingleton<AgentSpawner>();
     builder.Services.AddSingleton<AgentDelegation>();
     // Host projects have no Discord category, so no #agents channel is ever created here.
     builder.Services.AddSingleton(new Swarm.Server.Issues.ProjectAgentChannel(hostDatabase.Database,
@@ -69,6 +72,9 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<Swarm.Server.Questions.IQuestionDiscord>(s => s.GetRequiredService<FakeQuestionDiscord>());
     builder.Services.AddSingleton<IMentionDiscord, FakeReplies>();
     builder.Services.AddSingleton<Swarm.Server.Questions.QuestionService>();
+    builder.Services.AddSingleton(s => new RecordingOverlapPublisher(s.GetRequiredService<AgentRouter>()));
+    builder.Services.AddSingleton<IOverlapPublisher>(s => s.GetRequiredService<RecordingOverlapPublisher>());
+    builder.Services.AddSingleton<OverlapTracker>();
     builder.Services.AddSingleton<ConnectionDiagnostics>();
     builder.Services.AddControllers().AddApplicationPart(typeof(PairingController).Assembly);
     builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("pairing", limiter =>
@@ -89,8 +95,8 @@ if (args.Contains("--serve"))
         finally { sockets.TryRemove(context.TraceIdentifier, out _); }
     });
     app.MapControllers();
-    app.MapPost("/test/approve/{id}", (string id, PairingService pairing) =>
-        Results.Json(pairing.Approve(id, "discord-test-owner")));
+    app.MapPost("/test/approve/{id}", (string id, string? owner, PairingService pairing) =>
+        Results.Json(pairing.Approve(id, owner ?? "discord-test-owner")));
     app.MapPost("/test/drop-connections", () =>
     {
         foreach (var context in sockets.Values) context.Abort();
@@ -102,6 +108,24 @@ if (args.Contains("--serve"))
         catch (AgentRequestException error) { return Results.Json(new { error = error.Message }, statusCode: 400); }
     });
     app.MapGet("/test/agent/{sender}", async (string sender, SessionRegistry registry) => await registry.AvailableAsync(sender));
+    // /spawn without Discord: the same AgentSpawner path, then the default worker the command would save.
+    app.MapPost("/test/spawn/{sender}", async (string sender, TestSpawn request, AgentSpawner spawner, WorkerDefaults defaults) =>
+    {
+        try
+        {
+            var machine = spawner.ResolveMachine(sender, request.Machine);
+            var outcome = await spawner.SpawnAsync(sender, machine, request.Request);
+            if (request.DefaultChannelId is { } channel)
+                await defaults.SetAsync(sender, channel, WorkerScope.Here, outcome.SessionId);
+            return Results.Json(new { outcome.SessionId, outcome.Name, outcome.Harness, outcome.Model, outcome.Mode,
+                outcome.ProjectId, machine = outcome.Machine.MachineName, outcome.McpReady, outcome.McpState });
+        }
+        catch (SpawnException error) { return Results.Json(new { error = error.Message, started = error.Started }, statusCode: 400); }
+    });
+    app.MapGet("/test/spawn-models/{sender}/{harness}", async (string sender, string harness, AgentSpawner spawner) =>
+        (await spawner.ModelsAsync(sender, spawner.ResolveMachine(sender, null), harness)).Select(m => m.Id).ToArray());
+    app.MapGet("/test/worker/{sender}/{channel}", async (string sender, ulong channel, WorkerDefaults defaults) =>
+        (await defaults.ResolveAsync(sender, channel)).Session?.SessionId);
     app.MapGet("/test/agent-events", (TestAgentSink sink) => sink.Events.Select(x => new { destination = x.Destination, update = x.Update }).ToArray());
     app.MapGet("/test/chat-sent", (TestDiscordChat chat) => chat.Sent.ToArray());
     app.MapGet("/test/questions", (FakeQuestionDiscord questions) => questions.Posts.Select(x => new
@@ -115,6 +139,7 @@ if (args.Contains("--serve"))
         using var reader = new StreamReader(request.Body);
         return Results.Json(await questions.AnswerAsync(id, user, user, await reader.ReadToEndAsync(), "test"));
     });
+    app.MapGet("/test/overlap-warnings", (RecordingOverlapPublisher overlaps) => overlaps.Warnings.ToArray());
     await app.StartAsync();
     Console.WriteLine(app.Urls.Single());
     await app.WaitForShutdownAsync();
@@ -138,6 +163,8 @@ Check(!commandNames.Contains("work"), "/work is replaced by @swarm mentions");
 Check(commandNames.Contains("workers"), "Workers command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 Check(commandNames.Contains("track"), "Track command must be discoverable");
+Check(commandNames.Contains("spawn"), "Spawn command must be discoverable");
+Check(commandNames.Contains("digest"), "Digest command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -276,10 +303,16 @@ await JiraChecks.RunAsync();
 await SessionLifecycleChecks.RunAsync();
 await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
+await SpawnChecks.RunAsync();
 await SwarmMentionChecks.RunAsync();
+await JiraMentionChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
 await AgentChannelChecks.RunAsync();
+await OverlapChecks.RunAsync();
+await DigestChecks.RunAsync();
 await QuestionChecks.RunAsync();
+
+sealed record TestSpawn(SpawnRequest Request, string? Machine = null, ulong? DefaultChannelId = null);
 
 sealed class TestClock : TimeProvider
 {

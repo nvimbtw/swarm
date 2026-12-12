@@ -5,8 +5,9 @@ namespace Swarm.Server.Db.Repositories;
 
 public sealed class WorkRequestRepository(DatabaseService database)
 {
+    /// <param name="channelId">The Discord channel or thread the request came from; 0 when unknown.</param>
     public async Task CreateWorkRequestAsync(Guid requestId, string requesterId,
-        AgentRequest request, CancellationToken ct = default)
+        AgentRequest request, CancellationToken ct = default, ulong channelId = 0)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
@@ -16,13 +17,14 @@ public sealed class WorkRequestRepository(DatabaseService database)
 
         await DatabaseQueries.ExecuteAsync(connection, transaction, @"
             INSERT INTO WorkRequest (ID, TargetSessionID, RequesterUserID, RequesterSessionID, ParentRequestID,
-                Kind, DeliveryMode, Prompt, Status, Model, Reasoning, CreatedAt, RequesterMemberID)
+                Kind, DeliveryMode, Prompt, Status, Model, Reasoning, CreatedAt, DiscordChannelID, RequesterMemberID)
             VALUES ($id, $session, $user, $requesterSession, $parent, $kind, $delivery, $prompt, 'sending',
-                $model, $reasoning, $now,
+                $model, $reasoning, $now, $channel,
                 (SELECT m.ID FROM Member m JOIN Project p ON p.ServerID=m.ServerID
                  JOIN Session s ON s.WorkspaceProjectID=p.ID
                  WHERE s.ID=$session AND m.UserID=$user AND m.LeftAt IS NULL));",
             ct, ("$now", DateTimeOffset.UtcNow.ToString("O")),
+            ("$channel", channelId == 0 ? null : channelId.ToString()),
             ("$id", requestId.ToString()), ("$session", request.SessionId.ToString()),
             ("$user", userId), ("$delivery", request.Delivery), ("$prompt", request.Prompt),
             ("$model", (object?)request.Model ?? DBNull.Value),

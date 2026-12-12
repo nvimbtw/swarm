@@ -115,7 +115,7 @@ public sealed class SwarmMentionService(SessionRegistry sessions, WorkerDefaults
             await ReplyAsync(message, $"Not sent: your message and attachment links are over {MaxPrompt} characters.", ct);
             return MentionOutcome.Refused;
         }
-        var prompt = BuildPrompt(own, replied is null ? null : Quote(replied, agentName, botId));
+        var quoted = replied is null ? null : Quote(replied, agentName, botId);
 
         // The receipt shows what the person typed; the agent also gets the quoted context.
         var note = replied is null ? "" : $"\n-# ↩ with the message from {Inline(DisplayName(replied, agentName))} as context";
@@ -126,7 +126,9 @@ public sealed class SwarmMentionService(SessionRegistry sessions, WorkerDefaults
                     receiptId = await discord.ReplyAsync(message.ChannelId, message.Id, content, receipt, ct),
                 content => receiptId == 0 ? Task.CompletedTask
                     : discord.EditAsync(message.ChannelId, receiptId, content, ct)),
-            user, message.ChannelId, target, prompt, receiptText: receiptText);
+            user, message.ChannelId, target, BuildPrompt(own, quoted), receiptText: receiptText,
+            // Added context (the thread's Jira issue) takes room from the quoted message, never from the person's text.
+            promptWithin: budget => BuildPrompt(own, quoted, budget));
         return MentionOutcome.Sent;
     }
 
@@ -177,9 +179,9 @@ public sealed class SwarmMentionService(SessionRegistry sessions, WorkerDefaults
 
     /// <summary>
     /// The person's own text (with attachment links) always survives whole; the quoted context is cut to fit
-    /// <see cref="MaxPrompt"/>: first its text, then its attachment links, and finally all of it.
+    /// <paramref name="max"/> (<see cref="MaxPrompt"/>): first its text, then its attachment links, and finally all of it.
     /// </summary>
-    public static string BuildPrompt(string own, QuotedMessage? quoted)
+    public static string BuildPrompt(string own, QuotedMessage? quoted, int max = MaxPrompt)
     {
         if (quoted is null) return own;
         var header = $"\n\n---\nContext: this is a reply to a Discord message from {Inline(quoted.Author)}:\n";
@@ -188,7 +190,7 @@ public sealed class SwarmMentionService(SessionRegistry sessions, WorkerDefaults
         for (int keep = links.Count; keep >= 0; keep--)
         {
             var tail = string.Concat(links.Take(keep));
-            int budget = MaxPrompt - own.Length - header.Length - tail.Length;
+            int budget = max - own.Length - header.Length - tail.Length;
             // Shorten the quoted text before dropping links, but keep a useful excerpt while links remain.
             if (QuoteToFit(text, budget, keep == 0 ? 1 : Math.Min(text.Length, 40)) is { } fitted)
                 return own + header + fitted + tail;
