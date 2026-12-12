@@ -92,6 +92,17 @@ public sealed class DiscordChatClient(RestClient rest) : IDiscordChat
             $"https://discord.com/channels/{channel.GuildId}/{channel.Id}/{message.Id}");
     }
 
+    public async Task<ChatSent> SendAgentRequestAsync(ChatChannel channel, AgentAttribution requester,
+        string targetName, string prompt, CancellationToken ct)
+    {
+        var channelId = ulong.Parse(channel.Id);
+        var context = await AgentMessagePresentation.ResolveAsync(rest, requester, channelId, ct, channel);
+        var message = await rest.SendMessageAsync(channelId,
+            AgentMessagePresentation.AgentRequest(requester, targetName, prompt, channelId, context), cancellationToken: ct);
+        return new(channel.Id, message.Id.ToString(),
+            $"https://discord.com/channels/{channel.GuildId}/{channel.Id}/{message.Id}");
+    }
+
     private async Task RequireExistingReactionAsync(ulong channelId, ChatReactionTarget reaction, CancellationToken ct)
     {
         RestMessage message;

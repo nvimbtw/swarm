@@ -28,7 +28,11 @@ if (args.Contains("--serve"))
         ["Workspace:Projects:0:MemberDiscordIds:0"] = "discord-test-owner",
         // Connector tests prompt the owner's Swarm sessions as fellow project members.
         ["Workspace:Projects:0:MemberDiscordIds:1"] = "other-user",
-        ["Workspace:Projects:0:MemberDiscordIds:2"] = "another-user"
+        ["Workspace:Projects:0:MemberDiscordIds:2"] = "another-user",
+        // A second server: "outsider" may prompt the owner's "other" sessions but not "swarm" ones.
+        ["Workspace:Projects:1:Key"] = "other", ["Workspace:Projects:1:GuildId"] = "2",
+        ["Workspace:Projects:1:MemberDiscordIds:0"] = "discord-test-owner",
+        ["Workspace:Projects:1:MemberDiscordIds:1"] = "outsider"
     }).Build();
     await new ProjectProvisioning(hostDatabase.Database).ApplyAsync(workspaceConfiguration);
     builder.Services.AddSingleton(hostDatabase.Database);
@@ -49,6 +53,8 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<TestAgentSink>();
     builder.Services.AddSingleton<IAgentEventSink>(s => s.GetRequiredService<TestAgentSink>());
     builder.Services.AddSingleton<AgentRouter>();
+    builder.Services.AddSingleton<AgentDelegation>();
+    builder.Services.AddSingleton(AgentDelegationOptions.From(builder.Configuration));
     builder.Services.AddSingleton<TestDiscordChat>();
     builder.Services.AddSingleton<IDiscordChat>(s => s.GetRequiredService<TestDiscordChat>());
     builder.Services.AddSingleton<DiscordChatService>();

@@ -191,6 +191,18 @@ swarm disconnect --backend http://localhost:5142 --session <swarm-session-id>
 
 Reconnect restores live registrations after transport loss, with backoff up to approximately 31 seconds. Prompts and results are never replayed automatically. A disconnect cancels requests still waiting locally; work already accepted by the harness can continue. Connector restarts discard local attachments and waiting requests but retain credentials; reconnecting a conversation afterwards restores the same session ID. The backend drops a connector that stops answering WebSocket pings within about a minute, so its sessions leave the pickers. Live request correlation lasts up to 24 hours and is lost on restart; persisted request/event history remains in SQLite and is not replayed.
 
+## Hand work to other agents
+
+In Swarm mode, an agent can queue work in another connected Swarm-mode agent and use its answer:
+
+| Tool | What it does |
+| --- | --- |
+| `agent_list_sessions` | Lists the Swarm-mode sessions this session may send requests to. |
+| `agent_send_request` | Queues a prompt in one of them. It posts a silent `requester → target` embed and the answer to the current Discord channel/thread (or the backend's `SWARM_AGENT_CHANNEL_ID`). It can wait up to 50 seconds, or `notify_on_completion` returns the answer as a new prompt. |
+| `agent_get_result` | Reads a sent request's status and final output. Without an ID, it lists recent requests. |
+
+Both sessions must be in Swarm mode. The target must accept prompts from the requester's owner and from every person whose request the requester is working on. Chains cannot loop and are limited to four hops. See [agent-to-agent requests](docs/protocol.md#agent-to-agent-requests).
+
 ## Manage Jira issues and documents
 
 The same MCP connection exposes fifteen workspace tools:

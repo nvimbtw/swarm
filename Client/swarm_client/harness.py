@@ -36,8 +36,19 @@ def validate_queue_options(request):
 
 
 def prompt_text(request):
-    source = f"[Swarm Discord request {request['requestId']}; sender {request['senderId']}]\n"
-    if request.get("channelId"):
+    kind = request.get("requestKind")
+    requester = f"agent \"{request.get('requesterName', '')}\" (Swarm session {request.get('requesterSessionId', '')})"
+    if kind == "delegate":
+        source = (f"[Swarm agent request {request['requestId']} from {requester}, on behalf of Discord user "
+                  f"{request['senderId']}]\nAnother agent sent this request. Your final answer is returned to it "
+                  "(agent_get_result) and posted to the Discord channel/thread below, if any. Do not send a request "
+                  "back to the requesting agent; answer it.\n")
+    elif kind == "result":
+        source = (f"[Swarm agent result {request['requestId']}, returned by {requester}]\n"
+                  "An agent request you sent has finished. Continue the work it was part of.\n")
+    else:
+        source = f"[Swarm Discord request {request['requestId']}; sender {request['senderId']}]\n"
+    if request.get("channelId") and request["channelId"] != "0":
         source += (f"Swarm session: {request.get('sessionId', '')}; Discord channel/thread: {request['channelId']}.\n"
                    "Use Swarm MCP discord_read_messages for conversation context and discord_send_message "
                    "for concise shared updates or questions in this channel/thread. Keep detailed work, "
@@ -46,4 +57,7 @@ def prompt_text(request):
         if request.get("promptMessageId"):
             source += (f"Discord prompt receipt: {request['promptMessageId']}. "
                        "Use this as reply_to_message_id when posting updates about this request.\n")
+    if request.get("sessionMode") == "swarm":
+        source += ("To hand part of this work to another Swarm-mode agent, use agent_list_sessions and "
+                   f"agent_send_request with parent_request_id {request['requestId']}.\n")
     return source + request["prompt"]

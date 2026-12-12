@@ -50,6 +50,7 @@ Every subsequent envelope contains `version: 1`, `id`, `type`, and, when needed,
 | `discord.react` | `sessionId`, `channelId`, `messageId`, optional `emoji` (defaults to 👍) | `discord.result` with `channelId`, `messageId`, `emoji` |
 | `discord.emojis` | `sessionId`, `channelId`, optional `query` (up to 32 chars), `limit` (1–50, defaults to 20), `afterEmojiId` | `discord.result` with `guildId`, `emojis`, `nextAfterEmojiId` |
 | `workspace.<entity>.<action>` | Connector-bound `sessionId`, action fields described below | `workspace.result` with `item`, deletion confirmation, or `items`/`total`/`nextAfterId` |
+| `agent.list`, `agent.send`, `agent.result` | Connector-bound `sessionId`, fields described under [agent-to-agent requests](#agent-to-agent-requests) | `agent.result` |
 
 Errors use `type: error` with an `error` code. The unauthenticated `/ws` greeting demo is unrelated to this protocol.
 
@@ -61,7 +62,7 @@ Chat RPC travels in the connector-to-backend direction over the **existing sessi
 
 Native `connect` installs the generic `swarm mcp --auto` stdio configuration with the selected daemon's `config/value/write`, then uses `config/mcpServer/reload` to refresh loaded threads. The shared registration contains the connector home and Python entry point, not a pinned conversation, backend credential, or project. Reconnecting preserves other servers and avoids redundant configuration writes. An unrelated `swarm` entry is never overwritten. Configuration and verification run outside the backend registration lock, so the MCP callback can query the local service during setup. Setup is serialized per daemon adapter and bounded to 25 seconds; local connect RPC permits 60 seconds for attachment, registration, and setup.
 
-Native Codex MCP readiness requires the selected thread's inventory to advertise the six status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
+Native Codex MCP readiness requires the selected thread's inventory to advertise the seven status/chat tools, the three agent-to-agent tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
 
 T3 exposes a stdio spec for host or project settings. Claude exposes a launch-scoped resume command with Channels enabled and identity lifecycle hooks. In both paths the installed server's `swarm_status` call must reach the exact registered attachment before Swarm reports MCP ready. Claude must also complete a live Channels round trip before the backend advertises Discord control.
 
@@ -94,6 +95,22 @@ Initiatives (Jira Epics) and work items (other issue types) use `key` (a Jira ke
 Documents: create accepts `title` and `markdown`. Get needs `id`. Update/delete need `id` and `expectedVersion`; stale writes return `version_conflict_read_again`. Updates preserve omitted values. Deletes are soft and updates create revisions. List accepts `query`, `limit` (1–20) and `afterId` (default 0); search treats `%` and `_` literally. Results are ordered by ID, omit bodies, include the total number of matches and a nullable `nextAfterId` cursor. Titles are at most 200 characters and Markdown 8000. Failed reads are errors, never successful empty pages. See [backend storage and Discord handoff](../../Backend/docs/workspace.md) for provisioning and schema compatibility.
 
 A lost reply to a mutating call yields `workspace_delivery_unknown_read_before_retry`. Inspect current state before retrying: there is no durable operation-id deduplication. Native MCP readiness verifies the expanded inventory but only calls the read-only local `swarm_status`; it does not mutate project data.
+
+## Agent-to-agent requests
+
+A connected agent can queue a prompt in another agent's session and collect its answer. The stdio tools are `agent_list_sessions`, `agent_send_request` and `agent_get_result`. The connector forwards them as `agent.list`, `agent.send` (`targetSessionId`, `prompt` up to 4,000 characters, optional `channelId`, `parentRequestId`, `notify`) and `agent.result` (optional `requestId`), with the calling session taken from its attachment as for every other tool. Delivery reuses the `agent.submit` path below. The connector waits up to 30 seconds for a send, because the backend checks Discord access, posts a receipt and waits for the target's acknowledgment.
+
+Rules, all enforced by the backend:
+
+- Both sessions must be in Swarm mode (`agent_requests_need_swarm_mode`, `target_session_not_in_swarm_mode`), and a session cannot target itself.
+- The target must accept prompts from the requesting session's owner, under the same check as `/agent`. It must also accept them from every person the requester may currently be acting for: the senders of the requester's queued and running requests and of their parent chains (`requesting_person_not_allowed_on_target`). An agent therefore cannot carry a project member's instructions to a session in a project that member doesn't belong to. `agent_list_sessions` applies the same filter.
+- `parentRequestId` must be one of the requester's queued or running requests (`parent_request_not_active`). When omitted and exactly one is in flight, it is used. The parent links the request in `WorkRequest.ParentRequestID`.
+- A chain may not loop back to a session already in it (`agent_request_cycle`), and may be at most four agent hops deep (`agent_request_depth_exceeded`). A session may have ten unfinished agent requests (`too_many_agent_requests`).
+- `channelId` defaults to the parent request's Discord channel/thread, then to the backend's `SWARM_AGENT_CHANNEL_ID` (or `Swarm:AgentChannelId`). The requester's owner needs write access there; an unusable fallback only skips the post. The backend posts one silent embed, `requester → target` with the quoted prompt and the requester's attribution footer. The target's result is posted as a reply to it, as for `/agent`. Without any channel, nothing is posted.
+
+The target receives the prompt as a `requestKind: delegate` submission with `requesterSessionId`, `requesterName` and `parentRequestId`. Its harness prompt states which agent asked. `WorkRequest` stores the requester's owner as `RequesterUserID`, the requesting session as `RequesterSessionID`, and `Kind` `agent.delegate`.
+
+`agent.result` returns the status, `done`, error and stored final output of a request the calling session sent. Output is trimmed from the front so the reply fits the socket frame, and `outputTruncated` is then set. Without `requestId` it lists the ten most recent requests the session sent. The MCP tools can poll for up to 50 seconds (`wait_seconds`). With `notify`, Swarm queues the outcome back to the requesting session as a new `requestKind: result` prompt once the request is final. It runs on the requester owner's authority and posts its answer to the same channel. A lost send reply yields `agent_delivery_unknown_check_results`; list recent requests before resending.
 
 ## Harness requests and results
 

@@ -12,7 +12,7 @@ namespace Swarm.Server.Controllers;
 
 [ApiController]
 public sealed class SessionSocketController(PairingService pairing, SessionRegistry registry, AgentRouter agents,
-    DiscordChatService chat, WorkspaceService workspace,
+    DiscordChatService chat, WorkspaceService workspace, AgentDelegation delegation,
     ConnectionDiagnostics diagnostics, IHostApplicationLifetime lifetime,
     ILogger<SessionSocketController> logger) : ControllerBase
 {
@@ -105,6 +105,19 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
                                 ?? throw new JsonException("Invalid workspace request");
                             chatRequests.Add(HandleWorkspace(requestId!, workspaceKind, workspaceRequest));
                             break;
+                        case "agent.list":
+                        case "agent.send":
+                        case "agent.result":
+                            chatRequests.RemoveAll(task => task.IsCompletedSuccessfully);
+                            if (chatRequests.Count >= 16)
+                            {
+                                await Send(new { id = requestId, type = "error", error = "agent_tools_busy" });
+                                break;
+                            }
+                            var agentRequest = message.GetProperty("payload").Deserialize<AgentToolRequest>(JsonOptions)
+                                ?? throw new JsonException("Invalid agent request");
+                            chatRequests.Add(HandleAgentTool(requestId!, message.GetProperty("type").GetString()!, agentRequest));
+                            break;
                         case "agent.reply":
                         case "agent.event":
                             await agents.AcceptAsync(connectionId, message.GetProperty("type").GetString()!,
@@ -185,6 +198,45 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
             {
                 logger.LogWarning("Workspace request failed ({ErrorType}).", error.GetType().Name);
                 response = new { id, type = "error", error = "workspace_request_failed" };
+            }
+            try { await Send(response); }
+            catch (Exception error) when (error is OperationCanceledException or WebSocketException) { }
+        }
+
+        // Runs off the receive loop: a send waits for the target's acknowledgment, which may arrive on this socket.
+        async Task HandleAgentTool(string id, string kind, AgentToolRequest request)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(25));
+            object response;
+            try
+            {
+                var result = await delegation.ExecuteAsync(connectionId, kind, request, timeout.Token);
+                response = new { id, type = "agent.result", payload = result };
+            }
+            catch (Exception error) when (error is AgentRequestException or ChatException)
+            {
+                response = new { id, type = "error", error = error.Message };
+            }
+            catch (NetCord.Rest.RestException error)
+            {
+                response = new { id, type = "error", error = (int)error.StatusCode switch
+                {
+                    403 => "discord_access_denied", 404 => "discord_not_found", 429 => "discord_rate_limited",
+                    _ => "discord_unavailable"
+                } };
+            }
+            catch (Exception error) when (error is OperationCanceledException or HttpRequestException)
+            {
+                if (ct.IsCancellationRequested) return;
+                response = new { id, type = "error", error = kind == "agent.send"
+                    ? "agent_delivery_unknown_check_results" : "agent_request_timed_out" };
+            }
+            catch (Exception error)
+            {
+                logger.LogWarning("Agent tool request failed ({ErrorType}).", error.GetType().Name);
+                response = new { id, type = "error", error = kind == "agent.send"
+                    ? "agent_delivery_unknown_check_results" : "agent_request_failed" };
             }
             try { await Send(response); }
             catch (Exception error) when (error is OperationCanceledException or WebSocketException) { }

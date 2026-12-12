@@ -27,6 +27,12 @@ else:
     import fcntl
 
 MAX_LOCAL_REQUEST_BYTES = 128 * 1024
+# Agent-to-agent fields a tool call may set. The calling session always comes from the attachment.
+AGENT_FIELDS = {
+    "agent.list": set(),
+    "agent.send": {"targetSessionId", "prompt", "channelId", "parentRequestId", "notify"},
+    "agent.result": {"requestId"},
+}
 T3_SUBAGENT_DEPTH = 4
 
 
@@ -53,7 +59,7 @@ class Connector:
                                   "sessions": list(link.sessions.values())}
                                  for origin, link in self.links.items()]}
         if request.get("auto") and operation in {
-                "chat", "workspace", "mcp-status", "claude-poll", "claude-reply", "disconnect"}:
+                "chat", "workspace", "agent", "mcp-status", "claude-poll", "claude-reply", "disconnect"}:
             harness = request.get("harness", "codex")
             native_id = request.get("harness_session_id")
             if not native_id:
@@ -135,7 +141,7 @@ class Connector:
                 return {"status": "disconnected", "removed": session is not None}
         if operation == "sessions":
             return await link.request("session.list")
-        if operation in {"chat", "workspace", "mcp-status"}:
+        if operation in {"chat", "workspace", "agent", "mcp-status"}:
             return await self.session_tool(link, request)
         raise ValueError("Unknown operation")
 
@@ -299,14 +305,22 @@ class Connector:
             fields = {"channelId", "messageId", "emoji"}
         elif kind == "discord.emojis":
             fields = {"channelId", "query", "limit", "afterEmojiId"}
+        elif kind in AGENT_FIELDS:
+            fields = AGENT_FIELDS[kind]
         else:
             raise BackendError("invalid_tool_operation")
         payload = {key: request[key] for key in fields if key in request}
         payload["sessionId"] = session["registration"]["sessionId"]
         try:
-            response = await link.request(kind, payload)
+            # A send waits for Discord and for the target connector's acknowledgment (12 s) on the backend.
+            response = await link.request(kind, payload, **({"timeout": 30} if kind == "agent.send" else {}))
+            if kind in AGENT_FIELDS:
+                # Agent results carry their own request "status"; keep it apart from the RPC status.
+                return {"status": "ok", "result": response["payload"]}
             return {"status": "ok", **response["payload"]}
         except (BackendError, TimeoutError, aiohttp.ClientError, OSError) as error:
+            if kind == "agent.send" and (not isinstance(error, BackendError) or str(error) == "connection_lost"):
+                raise BackendError("agent_delivery_unknown_check_results") from None
             if kind == "discord.send" and (not isinstance(error, BackendError) or
                     str(error) in {"connection_lost", "chat_delivery_unknown_check_discord"}):
                 raise BackendError("chat_delivery_unknown_check_discord") from None

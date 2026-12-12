@@ -191,14 +191,18 @@ class BackendLink:
             await acknowledged.wait()
             await self.publish_agent_update(ws, payload, update)
 
-        return await adapter.submit(session, payload, emit, is_current, acknowledged)
+        # The prompt only offers agent-to-agent tools to sessions that may use them.
+        request = {**payload, "sessionMode": session["registration"]["mode"]}
+        return await adapter.submit(session, request, emit, is_current, acknowledged)
 
     async def publish_agent_update(self, ws, request, update):
         if self.ws is not ws or ws.closed:
             return
-        if update.get("status") == "completed" and update.get("output") and not request.get("promptMessageId"):
+        if (update.get("status") == "completed" and update.get("output") and not request.get("promptMessageId")
+                and not request.get("requestKind")):
             # Older backends have no public prompt receipt. Preserve readable
             # request context during a rolling upgrade, without a second post.
+            # Agent requests come from newer backends; their output goes back to an agent verbatim.
             prompt = request.get("prompt", "")
             excerpt = prompt[:600] + ("…" if len(prompt) > 600 else "")
             prefix = "**In response to:**\n> " + excerpt.replace("\n", "\n> ") + "\n\n"
@@ -214,7 +218,7 @@ class BackendLink:
         except (aiohttp.ClientError, OSError):
             pass  # Accepted work is never replayed onto a replacement connection.
 
-    async def request(self, kind, payload=None):
+    async def request(self, kind, payload=None, timeout=10):
         if self.ws is None or self.ws.closed:
             raise BackendError("backend_unavailable")
         request_id = str(uuid.uuid4())
@@ -222,7 +226,7 @@ class BackendLink:
         self.pending[request_id] = future
         try:
             await self.send(self.ws, {"version": 1, "id": request_id, "type": kind, "payload": payload})
-            result = await asyncio.wait_for(future, 10)
+            result = await asyncio.wait_for(future, timeout)
             if result.get("type") == "error":
                 raise BackendError(result.get("error", "backend_error"))
             return result
