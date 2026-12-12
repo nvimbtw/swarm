@@ -106,7 +106,7 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         try
         {
             if (request is not null)
-                await data.CreateWorkRequestAsync(requestId, senderId, request, ct);
+                await data.CreateWorkRequestAsync(requestId, senderId, request, ct, destination.ChannelId);
             persisted = request is not null;
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

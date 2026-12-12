@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Swarm.Server.Classi;
 using Swarm.Server.Db;
+using Swarm.Server.Digest;
 using Swarm.Server.Issues;
 using Swarm.Server.Workspace;
 
@@ -47,6 +48,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
                     ? await CreateAsync(project, initiative, request, ct)
                     : await UpdateAsync(project, initiative, request, ct);
                 if (threads is not null) await threads.AfterWriteAsync(projectId, item, ct);
+                await IssueTouchLog.RecordAsync(database, projectId, session.SessionId, action, item, ct);
                 return new { item };
             default: throw new WorkspaceException("unknown_workspace_operation");
         }

@@ -119,6 +119,7 @@ Check(!commandNames.Contains("work"), "/work is replaced by @swarm mentions");
 Check(commandNames.Contains("workers"), "Workers command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 Check(commandNames.Contains("track"), "Track command must be discoverable");
+Check(commandNames.Contains("digest"), "Digest command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -260,6 +261,7 @@ await SwarmAccessChecks.RunAsync();
 await SwarmMentionChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
 await AgentChannelChecks.RunAsync();
+await DigestChecks.RunAsync();
 
 sealed class TestClock : TimeProvider
 {
