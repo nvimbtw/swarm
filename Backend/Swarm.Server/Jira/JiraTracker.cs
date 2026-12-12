@@ -299,7 +299,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
             JiraId: JiraClient.Text(issue, "id"));
     }
 
-    private static bool IsEpic(JsonElement fields)
+    internal static bool IsEpic(JsonElement fields)
     {
         if (!fields.TryGetProperty("issuetype", out var type)) return false;
         int level = type.TryGetProperty("hierarchyLevel", out var l) && l.ValueKind == JsonValueKind.Number ? l.GetInt32() : 0;

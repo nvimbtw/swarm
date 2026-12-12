@@ -286,6 +286,7 @@ await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
 await SpawnChecks.RunAsync();
 await SwarmMentionChecks.RunAsync();
+await JiraMentionChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
 await AgentChannelChecks.RunAsync();
 await OverlapChecks.RunAsync();

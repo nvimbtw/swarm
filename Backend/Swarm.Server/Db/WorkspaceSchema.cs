@@ -96,5 +96,6 @@ public static class WorkspaceSchema
         CREATE INDEX IF NOT EXISTS IX_IssueTouch_Project ON IssueTouch(ProjectID, CreatedAt);
         CREATE INDEX IF NOT EXISTS IX_Document_Project ON Document(ProjectID, DeletedAt, ID);
         CREATE INDEX IF NOT EXISTS IX_IssueThread_JiraIssue ON IssueThread(JiraIssueID);
+        CREATE INDEX IF NOT EXISTS IX_WorkRequest_Thread ON WorkRequest(ThreadID);
         """;
 }

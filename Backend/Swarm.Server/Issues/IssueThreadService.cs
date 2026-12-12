@@ -21,7 +21,7 @@ public sealed record JiraWebhookEvent(string Event, string? IssueId, string? Iss
 /// every Swarm write and every Jira webhook. Forum posts carry tags for the issue's status and type.
 /// All Discord work is serialized by one gate, which also guarantees one thread per issue.
 /// </summary>
-public sealed class IssueThreadService(DatabaseService database, JiraClient jira, IIssueThreadDiscord discord,
+public sealed partial class IssueThreadService(DatabaseService database, JiraClient jira, IIssueThreadDiscord discord,
     ILogger<IssueThreadService> logger)
 {
     public const string ForumName = "jira", ForumType = "jira", LinkedChannelType = "text";
@@ -248,9 +248,11 @@ public sealed class IssueThreadService(DatabaseService database, JiraClient jira
     /// link) when the thread itself no longer exists, so a new one can be created.
     /// </summary>
     private async Task<bool> RefreshAsync(SqliteConnection connection, Link link, JiraItem item, bool deleted,
-        CancellationToken ct)
+        CancellationToken ct, bool syncPost = true)
     {
-        var embed = IssueEmbed.From(item, deleted);
+        // Every render merges in the agent field, so webhook and tool refreshes keep it.
+        var embed = IssueEmbed.From(item, deleted, await AgentFieldAsync(connection, link.ThreadRowId, ct));
+        Remember(link.ThreadRowId, item, deleted);
         ulong? messageId = link.EmbedMessageId;
         if (messageId is ulong existing)
         {
@@ -283,7 +285,11 @@ public sealed class IssueThreadService(DatabaseService database, JiraClient jira
         if (item.JiraId is { } id && id != link.IssueId)
             await ExecuteAsync(connection, "UPDATE IssueThread SET JiraIssueID=$id WHERE ThreadID=$thread;",
                 ct, ("$id", id), ("$thread", link.ThreadRowId));
-        if (link.InForum && !deleted && link.ForumId is ulong forumId)
+        // The stored title is the fallback prompt context when Jira does not answer, so it follows renames.
+        if (!deleted)
+            await ExecuteAsync(connection, "UPDATE Thread SET Title=$title WHERE ID=$thread AND Title<>$title;",
+                ct, ("$title", PostName(item)), ("$thread", link.ThreadRowId));
+        if (syncPost && link.InForum && !deleted && link.ForumId is ulong forumId)
             await SyncForumPostAsync(forumId, link.ThreadId, item, ct);
         return true;
     }

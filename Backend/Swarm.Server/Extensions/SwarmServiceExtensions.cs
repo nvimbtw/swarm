@@ -75,6 +75,8 @@ public static class SwarmServiceExtensions
 
         // One delivery path for /agent and @swarm mentions.
         services.AddSingleton<AgentPromptDelivery>();
+        // @swarm and /agent in a Jira issue's thread: issue context, request link and the embed's agent field.
+        services.AddSingleton<IPromptContextProvider, IssuePromptContext>();
         services.AddSingleton<IMentionDiscord, DiscordMentionClient>();
         services.AddSingleton<SwarmMentionService>();
 
