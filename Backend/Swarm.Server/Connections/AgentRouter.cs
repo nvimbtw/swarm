@@ -8,29 +8,94 @@ namespace Swarm.Server.Connections;
 // Upravlja komunikacijo med strežnikom in agenti.
 public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, WorkRequestRepository data)
 {
-    private sealed record Transport(Func<object, CancellationToken, Task> Send, Func<bool> Authenticated);
+    private sealed record Transport(Func<object, CancellationToken, Task> Send, Func<bool> Authenticated,
+        InstallationIdentity? Identity, DateTimeOffset ConnectedAt);
     private sealed record PendingRequest(Guid ConnectionId, Guid SessionId, AgentDestination Destination,
         TaskCompletionSource<JsonElement> Acknowledgment, DateTimeOffset CreatedAt, bool Persistent,
         Guid? RequesterSessionId = null, Func<AgentEvent, Task>? OnFinished = null);
+
+    /// <summary>A paired machine with a live connector socket, for <c>/spawn</c>.</summary>
+    public sealed record ConnectedMachine(Guid ConnectionId, string MachineId, string MachineName);
 
     /// <summary>A request that a session is working on or has queued: who sent it and where results go.</summary>
     public sealed record InFlightRequest(Guid RequestId, string SenderId, ulong ChannelId, Guid? RequesterSessionId);
 
     private readonly ConcurrentDictionary<Guid, Transport> _connections = new();
     private readonly ConcurrentDictionary<Guid, PendingRequest> _pendingRequests = new();
+    private readonly ConcurrentDictionary<Guid, (Guid ConnectionId, TaskCompletionSource<JsonElement> Reply)> _spawns = new();
     private readonly SemaphoreSlim _requestAdmission = new(1, 1);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(12);
     private static readonly TimeSpan RequestLifetime = TimeSpan.FromHours(24);
     private const int MaxOutstandingRequests = 1000;
     private const int MaxRequestsPerConnection = 100;
+    private const int MaxSpawnsPerConnection = 4;
 
-    public void Connect(Guid connectionId, Func<object, CancellationToken, Task> send, Func<bool> authenticated) =>
-        _connections[connectionId] = new(send, authenticated);
+    /// <param name="identity">The paired installation behind this socket; <c>/spawn</c> finds machines by it.</param>
+    public void Connect(Guid connectionId, Func<object, CancellationToken, Task> send, Func<bool> authenticated,
+        InstallationIdentity? identity = null) =>
+        _connections[connectionId] = new(send, authenticated, identity, DateTimeOffset.UtcNow);
+
+    /// <summary>The owner's connected machines (one entry per machine: its newest authenticated socket).</summary>
+    public ConnectedMachine[] Machines(string ownerId) => _connections
+        .Where(x => x.Value.Identity?.OwnerId == ownerId && x.Value.Authenticated())
+        .GroupBy(x => x.Value.Identity!.MachineId)
+        .Select(g => g.OrderByDescending(x => x.Value.ConnectedAt).First())
+        .Select(x => new ConnectedMachine(x.Key, x.Value.Identity!.MachineId, x.Value.Identity.MachineName))
+        .OrderBy(x => x.MachineName, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.MachineId)
+        .ToArray();
+
+    /// <summary>
+    /// Sends <c>agent.spawn</c> or <c>agent.spawn.options</c> to one installation and waits for its
+    /// <c>agent.spawn.reply</c>. Owner only: the socket's paired Discord owner must be the sender.
+    /// </summary>
+    public async Task<JsonElement> SpawnExchangeAsync(string senderId, Guid connectionId, string type,
+        IReadOnlyDictionary<string, object?> fields, TimeSpan timeout, CancellationToken ct = default)
+    {
+        if (type is not ("agent.spawn" or "agent.spawn.options")) throw new ArgumentException("Unknown spawn message", nameof(type));
+        if (!_connections.TryGetValue(connectionId, out var transport) || !transport.Authenticated() ||
+            transport.Identity is null) throw new AgentRequestException("machine_offline");
+        // Never start a conversation on someone else's machine, in any mode.
+        if (transport.Identity.OwnerId != senderId) throw new AgentRequestException("spawn_owner_only");
+        if (_spawns.Values.Count(x => x.ConnectionId == connectionId) >= MaxSpawnsPerConnection)
+            throw new AgentRequestException("installation_busy");
+
+        var requestId = Guid.NewGuid();
+        var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _spawns[requestId] = (connectionId, reply);
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(timeout);
+            var payload = new Dictionary<string, object?>(fields) { ["requestId"] = requestId, ["senderId"] = senderId };
+            await transport.Send(new { version = 1, id = requestId, type, payload }, limit.Token);
+            return await reply.Task.WaitAsync(limit.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // A start may still be running on the machine: the caller must check before retrying.
+            throw new AgentRequestException(type == "agent.spawn" ? "spawn_unconfirmed_check_your_machine" : "machine_timed_out");
+        }
+        catch (System.Net.WebSockets.WebSocketException)
+        {
+            throw new AgentRequestException(type == "agent.spawn" ? "spawn_unconfirmed_check_your_machine" : "connection_lost");
+        }
+        finally { _spawns.TryRemove(requestId, out _); }
+    }
+
+    /// <summary>Accepts an <c>agent.spawn.reply</c> only from the socket the request was sent to.</summary>
+    public void AcceptSpawnReply(Guid connectionId, JsonElement payload)
+    {
+        var id = payload.GetProperty("requestId").GetGuid();
+        if (_spawns.TryGetValue(id, out var pending) && pending.ConnectionId == connectionId)
+            pending.Reply.TrySetResult(payload.Clone());
+    }
 
     public async Task DisconnectAsync(Guid connectionId)
     {
         _connections.TryRemove(connectionId, out _);
+        foreach (var spawn in _spawns.Values.Where(x => x.ConnectionId == connectionId))
+            spawn.Reply.TrySetException(new AgentRequestException("spawn_unconfirmed_check_your_machine"));
         foreach (var (requestId, request) in _pendingRequests.Where(x => x.Value.ConnectionId == connectionId).ToArray())
         {
             if (!_pendingRequests.TryRemove(requestId, out _)) continue;
@@ -119,7 +184,7 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         try
         {
             if (request is not null)
-                await data.CreateWorkRequestAsync(requestId, senderId, request, ct);
+                await data.CreateWorkRequestAsync(requestId, senderId, request, ct, destination.ChannelId);
             persisted = request is not null;
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);

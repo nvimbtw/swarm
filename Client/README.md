@@ -99,6 +99,33 @@ Mention the bot with a prompt in any channel or thread, e.g. `@swarm ayo claude 
 
 `/workers` privately lists who has which default worker in the current channel/thread (session, harness, model, machine, online/offline) and your own personal default. Defaults that point at sessions you couldn't prompt yourself are left out entirely, so the list reveals nothing `/agent` wouldn't.
 
+### Start a new conversation with `/spawn`
+
+```text
+/spawn harness:codex path:/home/you/project
+/spawn harness:t3 path:/home/you/project model:claude-opus-5-5 effort:high prompt:Run the tests mode:swarm
+```
+
+`/spawn` starts a **new** conversation on your own paired machine and connects it exactly as `swarm connect` would: same stable session ID derived from the new conversation, same registration, the model and machine shown in pickers. Only the machine's paired owner can spawn on it, in Solo and in Swarm mode; other members never see your machines.
+
+| Option | Behavior |
+| --- | --- |
+| `harness` | `t3` (T3 Code) or `codex` (the Codex app-server daemon). Claude Code isn't offered: Channels need an interactive launch, so start it locally and connect it with the skill. |
+| `path` | Typed absolute folder on that machine. The connector checks that it exists and is a folder. For T3 it must be inside a T3 project; Swarm never creates T3 projects and shows T3's own error otherwise. |
+| `model`, `effort` | Optional. For Codex, autocomplete lists the daemon's models and their efforts, and the connector rejects anything else (`unsupported_model_or_reasoning`). For T3 they are free text: the provider is inferred from the model (`claude*`, `opus*`, `sonnet*`, `haiku*`, `fable*` → `claudeAgent`, anything else → `codex`), and `effort` needs a `model`. |
+| `machine` | Needed only when you have several connected machines; autocomplete lists only yours. |
+| `mode` | `solo` (default) or `swarm`, as for `connect`. |
+| `prompt` | Optional first message, up to 4,000 characters. It is delivered through the normal `/agent` path, so its result is posted as a reply in the channel. |
+| `default` | `here` (default) makes the new agent your `@swarm` default worker for this channel or thread, `everywhere` your personal default, `no` leaves defaults alone. |
+| `name`, `project` | Optional. Defaults: `<folder>-<harness>` (or the folder's saved `session_name_prefix`) and the folder's saved project label from `.swarm/config.json`, else the folder name. |
+
+The reply is a quiet public message (no notification, no mentions) naming the agent, harness, model, machine and folder, its mode and project, whether it became the default, and its MCP state. Errors are private and carry a code, such as `spawn_path_not_found`, `t3_path_not_in_a_t3_project` or `choose_a_machine`. If a conversation was started but could not be connected, the error says so: check the machine before retrying, because Swarm never starts a second one for the same request.
+
+- **Codex** uses the daemon's `thread/start` with the folder as `cwd` and the model, then applies the effort with `thread/settings/update` and names the thread after the session. No message is sent unless you give a `prompt`. MCP is installed and verified as for `connect`. The thread stays loaded on the shared daemon: open it locally with `codex resume <thread-id>`.
+- **T3** runs `t3 thread start` with the session name as title. T3 requires a first message, so the thread starts with a short neutral opener: it says the conversation was started from Swarm, asks the agent to call `swarm_status` once to confirm its connection, reply in one line and wait for instructions. A `prompt` follows as the next turn. MCP readiness follows the T3 rules above: it becomes ready when the thread's `swarm-t3` server reaches the connector, so the `swarm-t3` entry must already be in T3's MCP settings.
+
+The long-running service has no conversation environment of its own. It uses the T3 CLI and T3 data directory of the last successful T3 attachment, then `T3CODE_CLI_PATH`/`T3CODE_HOME` from the service's environment, then `t3` on `PATH` or `~/.t3/bin/t3`; otherwise it reports `t3_cli_unknown_connect_a_t3_session_first`. Codex uses the daemon socket of the last Codex attachment, else the default socket. These hints are kept in `~/.swarm/harnesses.json`.
+
 `queued` means the connector accepted the request. The turn may still be waiting to start. Requests wait for current work and native queued input to finish. Completion, failure, interruption, or uncertain delivery is posted to the originating channel with the request UUID. Injected requests share the active turn's result and receive output completed after injection. When the native CLI consumes a queued prompt before Swarm starts it, the connector adopts the turn using the exact request/client ID instead of reporting a false delivery failure. Genuine uncertainty still requires checking local Codex before resending. During a rolling backend upgrade, successful responses without a prompt receipt carry a quoted prompt excerpt in the message body.
 
 Codex and T3 relay the final assistant text. Claude Code relays the text submitted through `swarm_channel_reply`. Codex messages explicitly marked `commentary` stay local. Older daemon messages without phase metadata retain the previous relay behavior. Approvals stay in the local harness. Output is bounded to 16,000 characters, may shrink further to fit the wire limit, and is split into Discord-sized messages with mentions disabled. Model catalogs describe capabilities; they do not guarantee account entitlement.
@@ -263,6 +290,7 @@ After updating the connector, restart the shared service when it will not disrup
 | `~/.swarm/config.json` | Machine UUID and display name. |
 | `~/.swarm/credentials.json` | Private bearer credentials, keyed by backend origin. Never copy them between origins. |
 | `~/.swarm/connector.sock`, `connector.lock` | User-only CLI transport and single-instance lock. |
+| `~/.swarm/harnesses.json` | The T3 CLI/data directory and Codex socket of the last successful attachments, used by `/spawn`. No credentials. |
 | `<workspace>/.swarm/config.json` | Project preferences; no credentials or live thread IDs. Add `.swarm/` to the project's ignore rules. |
 
 `--home /path` or `SWARM_HOME` isolates an installation; use the same value for the service and its CLI commands. Workspace paths, native thread IDs, and daemon socket paths stay local. The backend receives session metadata and delivery capability, plus, for Swarm-mode attachments only, the repository identity, branch and changed file paths used for [overlap warnings](#overlap-warnings).

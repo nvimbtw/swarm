@@ -6,12 +6,17 @@ import uuid
 
 import aiohttp
 
-from .harness import HarnessError
+from .harness import HarnessError, StartedConversationError
 from .protocol import MAX_MESSAGE_BYTES, MAX_OUTPUT_CHARS, MAX_PROMPT_CHARS, delivery_failure, encode_message
 
 
 class BackendError(RuntimeError):
     pass
+
+
+# Starting a thread (30 s), attaching and registering it (20 s) and MCP setup (25 s) are each bounded;
+# this caps the whole /spawn. The backend waits a little longer for the reply.
+SPAWN_SECONDS = 80
 
 
 class BackendLink:
@@ -106,11 +111,16 @@ class BackendLink:
                 if session is not None and isinstance(payload.get("overlaps"), list):
                     session["overlaps"] = payload["overlaps"]
                 continue
-            if result.get("version") == 1 and result.get("type") in {"agent.submit", "agent.describe"}:
+            if result.get("version") == 1 and result.get("type") in {
+                    "agent.submit", "agent.describe", "agent.spawn", "agent.spawn.options"}:
+                spawn = result["type"].startswith("agent.spawn")
                 if len(self.incoming) >= 100:
-                    await self.reply_agent(ws, result, {"status": "failed", "error": "connector_busy"})
+                    if spawn:
+                        await self.reply_spawn(ws, result, {"status": "failed", "error": "connector_busy"})
+                    else:
+                        await self.reply_agent(ws, result, {"status": "failed", "error": "connector_busy"})
                     continue
-                task = asyncio.create_task(self.agent_request(ws, result))
+                task = asyncio.create_task(self.spawn_request(ws, result) if spawn else self.agent_request(ws, result))
                 self.incoming.add(task)
                 task.add_done_callback(self.incoming.discard)
                 continue
@@ -157,6 +167,58 @@ class BackendLink:
         finally:
             # Events cannot overtake the acknowledgment, even for an instant Codex turn.
             acknowledged.set()
+            if response_future is not None and not response_future.done():
+                response_future.cancel()
+
+    async def reply_spawn(self, ws, message, response):
+        payload = message.get("payload") or {}
+        await self.send(ws, {"version": 1, "id": message.get("id"), "type": "agent.spawn.reply",
+                             "payload": {"requestId": payload.get("requestId"), **response}})
+
+    async def spawn_request(self, ws, message):
+        """agent.spawn starts and connects a new conversation; agent.spawn.options lists models.
+
+        Only the paired owner may start conversations on this machine, whatever the mode."""
+        response_future = None
+        try:
+            try:
+                payload = message["payload"]
+                request_id = str(uuid.UUID(payload["requestId"]))
+                if request_id != message["id"]:
+                    raise HarnessError("invalid_request")
+                cached = self.handled.get(request_id)
+                if cached is not None:
+                    await self.reply_spawn(ws, message, await asyncio.shield(cached))
+                    return
+                response_future = asyncio.get_running_loop().create_future()
+                self.handled[request_id] = response_future
+                self.evict_old_replies(request_id)
+                owner_id = self.service.storage.credentials.get(self.origin, {}).get("ownerId")
+                if not owner_id or payload.get("senderId") != owner_id:
+                    raise HarnessError("spawn_owner_only")
+                if self.ws is not ws or ws.closed:
+                    raise HarnessError("connection_lost")
+                if message["type"] == "agent.spawn.options":
+                    async with asyncio.timeout(10):
+                        response = {"status": "available", **await self.service.spawn_options(payload)}
+                else:
+                    async with asyncio.timeout(SPAWN_SECONDS):
+                        response = await self.service.spawn(self, payload)
+            except StartedConversationError as error:
+                # Honest partial state: the conversation exists locally but is not connected.
+                response = {"status": "failed", "error": str(error), "started": True}
+            except (HarnessError, BackendError) as error:
+                response = {"status": "failed", "error": str(error)}
+            except TimeoutError:
+                response = {"status": "unknown", "error": "spawn_unconfirmed_check_local_harness"}
+            except (ValueError, KeyError, TypeError, AttributeError, OSError):
+                response = {"status": "failed", "error": "invalid_request"}
+            if response_future is not None and not response_future.done():
+                response_future.set_result(response)
+            await self.reply_spawn(ws, message, response)
+        except (aiohttp.ClientError, OSError):
+            pass
+        finally:
             if response_future is not None and not response_future.done():
                 response_future.cancel()
 
