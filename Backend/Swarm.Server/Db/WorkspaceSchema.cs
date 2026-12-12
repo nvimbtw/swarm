@@ -7,6 +7,8 @@ namespace Swarm.Server.Db;
 /// WorkItem, WorkItemLink and WorkItemEvent tables (and the WorkItemOverview view) are dropped by
 /// <see cref="DatabaseMigration.DropLegacyTrackerAsync"/>. IssueThread links a Jira issue to its one
 /// Discord thread (a #jira forum post or a thread linked with /track) and the embed that mirrors it.
+/// IssueTouch records each Jira issue an agent session created or updated through the MCP tools, and
+/// ProjectDigest the last day whose digest was posted to the project's #agents channel.
 /// </summary>
 public static class WorkspaceSchema
 {
@@ -22,6 +24,8 @@ public static class WorkspaceSchema
         await AddColumn("WorkRequest", "CreatedAt", "TEXT NOT NULL DEFAULT ''");
         // Each Swarm project maps to one Jira project on the configured site (initiatives/work items).
         await AddColumn("Project", "JiraProjectKey", "TEXT");
+        // The Discord channel or thread a request was sent from, so the daily digest can link to it.
+        await AddColumn("WorkRequest", "DiscordChannelID", "TEXT");
         transaction.Commit();
 
         async Task AddColumn(string table, string column, string definition)
@@ -80,6 +84,16 @@ public static class WorkspaceSchema
             ThreadID INTEGER NOT NULL UNIQUE REFERENCES Thread(ID), EmbedMessageID TEXT,
             CreatedAt TEXT NOT NULL, DeletedInJiraAt TEXT, PRIMARY KEY(ProjectID, JiraIssueKey)
         );
+        CREATE TABLE IF NOT EXISTS IssueTouch (
+            ID INTEGER PRIMARY KEY, ProjectID INTEGER NOT NULL REFERENCES Project(ID),
+            SessionID TEXT NOT NULL REFERENCES Session(ID), JiraIssueKey TEXT NOT NULL, Summary TEXT NOT NULL,
+            URL TEXT, Action TEXT NOT NULL, CreatedAt TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ProjectDigest (
+            ProjectID INTEGER PRIMARY KEY REFERENCES Project(ID), LastDigestDate TEXT NOT NULL,
+            PostedAt TEXT NOT NULL, DiscordMessageID TEXT
+        );
+        CREATE INDEX IF NOT EXISTS IX_IssueTouch_Project ON IssueTouch(ProjectID, CreatedAt);
         CREATE INDEX IF NOT EXISTS IX_Document_Project ON Document(ProjectID, DeletedAt, ID);
         CREATE INDEX IF NOT EXISTS IX_IssueThread_JiraIssue ON IssueThread(JiraIssueID);
         """;
