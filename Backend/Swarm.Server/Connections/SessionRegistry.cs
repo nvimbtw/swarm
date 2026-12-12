@@ -115,6 +115,25 @@ public sealed class SessionRegistry(SessionRepository data)
             (x.Mode == "swarm" && peers.Contains((x.ProjectId, x.Identity.OwnerId)))).ToArray();
     }
 
+    /// <summary>
+    /// Whether <paramref name="userId"/> could prompt the stored session if it were connected: the same
+    /// <see cref="Decide"/> rule with live membership. For listings that include offline sessions; delivery always
+    /// uses <see cref="CheckAccessAsync"/> on the live registration.
+    /// </summary>
+    public async Task<bool> CouldPromptAsync(string userId, RegisteredSession stored, CancellationToken ct = default)
+    {
+        if (!IsControllable(stored)) return false;
+        if (stored.Identity.OwnerId == userId || stored.Mode != "swarm") return Decide(stored, userId, null).Allowed;
+        return Decide(stored, userId,
+            await data.GetSwarmProjectAccessAsync(stored.ProjectId, stored.Identity.OwnerId, userId, ct)).Allowed;
+    }
+
+    /// <summary>The live registration, whoever may use it. Callers check access before revealing it.</summary>
+    public RegisteredSession? Find(Guid sessionId)
+    {
+        lock (_gate) return _sessions.GetValueOrDefault(sessionId);
+    }
+
     /// <summary>Whether any connector currently registers this session, regardless of who may use it.</summary>
     public bool IsRegistered(Guid sessionId)
     {

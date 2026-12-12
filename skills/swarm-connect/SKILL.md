@@ -23,6 +23,6 @@ Use the attachment's Swarm session ID for disconnect. If unavailable, inspect st
 
 In Swarm mode, hand work to another Swarm-mode agent with `agent_list_sessions` and `agent_send_request` (pass the incoming request ID as `parent_request_id`), then read its answer with `agent_get_result` or let `notify_on_completion` return it as a new prompt. Never resend after uncertain delivery; list recent requests first.
 
-Discord `/agent` queues prompts for all three harnesses. Native Codex also supports active-turn inject and model/reasoning overrides. Approvals stay local. Keep detailed work local and send chosen shared updates through MCP. Check the conversation before resending after uncertain delivery.
+Discord `/agent` and `@swarm` mentions queue prompts for all three harnesses. Native Codex also supports active-turn inject and model/reasoning overrides. Approvals stay local. Keep detailed work local and send chosen shared updates through MCP. Check the conversation before resending after uncertain delivery.
 
 Use workspace list/search before creating items. Updates and deletes require the last read version. Move finished work to verification and close only after user agreement. Workspace changes persist to SQLite. After an uncertain write, inspect current state before retrying. [Workspace provisioning](../../Backend/docs/workspace.md#provision-a-project-before-using-its-tools)
