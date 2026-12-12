@@ -61,6 +61,8 @@ public interface IIssueThreadDiscord
     /// <summary>Null when the channel no longer exists.</summary>
     Task<IssueChannel?> GetChannelAsync(ulong channelId, CancellationToken ct);
     Task<ulong> CreateForumAsync(ulong guildId, ulong categoryId, string name, CancellationToken ct);
+    /// <summary>Creates a text channel under the category, such as a project's #agents channel.</summary>
+    Task<ulong> CreateTextChannelAsync(ulong guildId, ulong categoryId, string name, CancellationToken ct);
     Task<IReadOnlyList<ForumTag>> GetForumTagsAsync(ulong forumId, CancellationToken ct);
     /// <summary>Adds tags by name, keeping the existing ones; returns the forum's full tag list.</summary>
     Task<IReadOnlyList<ForumTag>> AddForumTagsAsync(ulong forumId, IReadOnlyList<string> names, CancellationToken ct);

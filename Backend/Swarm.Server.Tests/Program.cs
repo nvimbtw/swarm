@@ -54,6 +54,9 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<IAgentEventSink>(s => s.GetRequiredService<TestAgentSink>());
     builder.Services.AddSingleton<AgentRouter>();
     builder.Services.AddSingleton<AgentDelegation>();
+    // Host projects have no Discord category, so no #agents channel is ever created here.
+    builder.Services.AddSingleton(new Swarm.Server.Issues.ProjectAgentChannel(hostDatabase.Database,
+        new FakeIssueDiscord(), Microsoft.Extensions.Logging.Abstractions.NullLogger<Swarm.Server.Issues.ProjectAgentChannel>.Instance));
     builder.Services.AddSingleton(AgentDelegationOptions.From(builder.Configuration));
     builder.Services.AddSingleton<TestDiscordChat>();
     builder.Services.AddSingleton<IDiscordChat>(s => s.GetRequiredService<TestDiscordChat>());
@@ -256,6 +259,7 @@ await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
 await SwarmMentionChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
+await AgentChannelChecks.RunAsync();
 
 sealed class TestClock : TimeProvider
 {
