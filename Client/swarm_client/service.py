@@ -10,6 +10,7 @@ import uuid
 import aiohttp
 
 from . import __version__
+from .activity import ActivityReporter
 from .backend import BackendError, BackendLink
 from .claude import Channel, ClaudeAdapter, identity_file
 from .codex import CodexAdapter
@@ -44,6 +45,7 @@ class Connector:
         self.adapters: dict[object, HarnessAdapter] = {}
         self.t3_parents = {}
         self.liveness_seconds = float(os.environ.get("SWARM_LIVENESS_SECONDS", "30"))
+        self.activity = ActivityReporter(self, float(os.environ.get("SWARM_ACTIVITY_SECONDS", "60")))
 
     async def post(self, origin, path, payload):
         async with self.http.post(origin + path, json=payload, allow_redirects=False) as response:
@@ -295,7 +297,7 @@ class Connector:
             raise BackendError("session_not_registered")
         if request.get("operation") == "mcp-status":
             return {"status": "ok", "backend": link.origin, "connection": link.state,
-                    "session": session["registration"]}
+                    "session": session["registration"], "overlaps": session.get("overlaps", [])}
         kind = request["kind"]
         if kind in WORKSPACE_OPERATIONS:
             fields = WORKSPACE_FIELDS
@@ -579,7 +581,8 @@ async def serve(home):
             address = f"127.0.0.1:{port}" if os.name == "nt" else str(storage.socket)
             print(json.dumps({"status": "listening", "socket": address}), flush=True)
             monitors = [asyncio.create_task(connector.monitor_claude_channels()),
-                        asyncio.create_task(connector.monitor_liveness())]
+                        asyncio.create_task(connector.monitor_liveness()),
+                        asyncio.create_task(connector.activity.run())]
             try:
                 async with server:
                     await stopped.wait()

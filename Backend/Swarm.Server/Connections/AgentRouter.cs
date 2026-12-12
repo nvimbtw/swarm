@@ -56,6 +56,19 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
         catch { /* Best-effort notification: the session is already removed from registry and database. */ }
     }
 
+    /// <summary>Best-effort backend-initiated notice to one connector connection; no reply is expected.</summary>
+    public async Task<bool> NotifyConnectionAsync(Guid connectionId, string type, object payload,
+        CancellationToken ct = default)
+    {
+        if (!_connections.TryGetValue(connectionId, out var transport) || !transport.Authenticated()) return false;
+        try
+        {
+            await transport.Send(new { version = 1, id = Guid.NewGuid(), type, payload }, ct);
+            return true;
+        }
+        catch { return false; }
+    }
+
     /// <summary>Requests queued for or running in <paramref name="sessionId"/>, oldest first.</summary>
     public InFlightRequest[] InFlight(Guid sessionId) => _pendingRequests
         .Where(x => x.Value.SessionId == sessionId && x.Value.Persistent)

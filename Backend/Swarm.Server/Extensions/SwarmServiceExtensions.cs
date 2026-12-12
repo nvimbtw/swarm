@@ -66,6 +66,11 @@ public static class SwarmServiceExtensions
         services.AddSingleton<WorkerDefaults>();
         services.AddSingleton<IDiscordChat, DiscordChatClient>();
         services.AddSingleton<DiscordChatService>();
+        // Overlap warnings: in-memory activity snapshots, quiet #agents posts and session.overlaps notices.
+        services.AddSingleton<OverlapTracker>();
+        services.AddSingleton<OverlapPublisher>();
+        services.AddSingleton<IOverlapPublisher>(s => s.GetRequiredService<OverlapPublisher>());
+        services.AddHostedService(s => s.GetRequiredService<OverlapPublisher>());
 
         // Discord publisher.
         services.AddSingleton<AgentDiscordPublisher>();
