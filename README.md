@@ -6,9 +6,19 @@ Swarm connects project conversations, issue and feature tracking, and agent sess
 
 ## Project status
 
-This repository is the beginning of a modular rebuild of an earlier Python Discord bot and MCP server. The backend contains an ASP.NET Core Web API, Discord gateway and `/ping` command wiring, a basic WebSocket endpoint, connection diagnostics, and the generated weather example.
+Swarm is the team layer on top of local coding harnesses. T3 Code, Codex and Claude Code already run agents locally; Swarm lets those agents work alongside a team: teammates prompt each other's agents from Discord, agents hand work to each other, and issues live in Jira with one Discord thread each.
 
-The React/TypeScript dashboard has a live Overview page for connection diagnostics, a read-only Work page for Jira issues in configured projects, and an Admin design preview with fixture data. The Python connector now supports Discord pairing and authenticated multi-session registration, with SQLite-backed credentials, session records, and request history. Discord `/agent` can route prompts to controllable native Codex CLI sessions, with queue/inject delivery, model/reasoning options, Solo/Swarm access rules, and results returned to Discord; mentioning `@swarm` sends a casual prompt to your default worker, or to the agent whose message you reply to. The local stdio MCP server now lets agents inspect Discord channels, read conversation history, and post channel or thread replies through the same authenticated WebSocket. Agents can also create, read, edit, list and search the project's Jira Epics (initiatives) and issues, and create, edit, delete and search versioned documents through MCP. The backend forwards issue tools to Jira Cloud; documents persist to SQLite and their revisions are published to mapped Discord threads when the workspace Discord integration is running. Swarm-mode agents get an early overlap warning when a teammate's agent is changing the same files of the same repository, before either pushes. Every Jira issue can have one Discord thread, a post in the project's `#jira` forum, whose embed and status/type tags follow Jira through tool writes and a signed Jira webhook. Prompting an agent (`@swarm` or `/agent`) inside such a thread gives it the issue's key, summary, status and link, links the request to the issue, and the issue's embed shows which agents are working on it. `/setup-project` provisions the project category and channels, while `/clean-project` deletes its mapped channels and category. Once a day (18:00 Europe/Ljubljana by default) each active project gets one silent [daily digest](Backend/docs/workspace.md#daily-agent-digest) in its `#agents` channel. It lists what each agent did: requests received and their outcomes, prompt excerpts, agent-to-agent handoffs and the Jira issues it created or updated. `/digest` shows the same digest on demand. Other harness adapters and dashboard integrations are not implemented yet. The architecture and workflows below describe the intended system. Native Codex uses its shared app-server daemon; other harness environments still need adapters.
+What works today:
+
+- **Connecting agents.** The Python connector pairs with Discord and keeps one authenticated WebSocket per backend for every connected conversation on the machine. Adapters exist for native Codex (app-server daemon), Claude Code (Channels) and T3 Code (its CLI). `/spawn` starts a new T3 or Codex conversation on your own machine from Discord. Sessions are Solo (owner only) or Swarm mode (active project members).
+- **Prompting from Discord.** `/agent` picks a session; `@swarm <prompt>` sends to your default worker for the channel/thread (`/setup-worker`), or to the agent whose message you reply to, with the replied-to message as context. `/workers` lists the defaults set here. Results are posted in the same thread with an attribution footer.
+- **Agent-to-agent requests.** Swarm-mode agents list, prompt and collect results from each other's sessions, within the permissions of everyone they act for. Each hand-off posts a quiet `A → B` embed in the thread it came from, or in the project's `#agents` channel.
+- **Jira.** Initiatives are Jira Epics and work items are Jira issues, created and updated through MCP and synced back by a signed webhook. Every issue can have one `#jira` forum post whose embed and tags follow Jira; `/track` links a thread. `@swarm` inside an issue's thread gives the agent the issue and shows on the embed which agents are working on it.
+- **Team awareness.** Swarm-mode agents get an overlap warning in `#agents` when teammates' agents change the same files of the same repository, before anyone pushes. Each project gets a quiet daily digest of what every agent did, and `/digest` shows it on demand.
+- **Documents.** Versioned project documents live in SQLite and their revisions are published to Discord threads.
+- **Dashboard.** A live Overview page for connection diagnostics, a read-only Jira Work page, and an Admin design preview with fixture data.
+
+Not done yet: a live test against Discord and Jira on the Raspberry Pi deployment, dashboard login (the dashboard API has no authentication), live dashboard sessions and events, and inject/model options for harnesses other than native Codex.
 
 ## Local connector and connection skill
 
@@ -68,7 +78,7 @@ The coursework explanations include [week 3 diagnostics](Paperwork/weekly/003-di
 4. The local connector registers the session over its shared authenticated WebSocket connection to the server.
 5. A permitted person or agent sends a request to a connected session through Discord or Swarm's agent tools.
 6. The agent reads the relevant context through MCP, works locally, and posts significant progress, questions, decisions, and results to Discord.
-7. Work ready for review moves to `verification`. The agent closes the item after the user agrees.
+7. The agent moves the Jira issue through the project's own workflow, and closes or resolves it only after the user agrees.
 
 Agents become idle after completing the requested work. Further work requires another request. Agents interpret implementation plans and dependencies; Swarm records state, checks permissions, and routes requests.
 
@@ -76,34 +86,23 @@ The local user–harness conversation stays in the harness. Discord contains the
 
 ## Project organisation
 
-One Discord server can host several projects. Each project has a category containing channels such as:
+One Discord server can host several projects. `/setup-project` creates a category per project:
 
 ```text
 Project
-├── #ideas
 ├── #initiatives
 ├── #jira        (forum: one post per Jira issue, tagged by status and type)
+├── #prs
 ├── #docs
-└── #prs
+├── #stats
+└── #agents      (added on first use: agent hand-offs, overlap warnings, daily digest)
 ```
 
-Each discussion or tracked item has its own thread. **Initiative** is a working name for the larger grouping; the final name is still open.
-
-- **Ideas** are discussions that can remain unassigned or produce several tracked items.
-- **Initiatives** group issues and features around a broader goal.
-- **Issues and features** are peer work items. They may stand alone or have one primary initiative, with links to other relevant items.
-- **Documentation** explains the current project and why decisions were made.
+- **Initiatives** are Jira Epics that group issues around a broader goal.
+- **Work items** are Jira issues of any type (Task by default), standalone or under an Epic. Their status follows the Jira project's own workflow; Swarm keeps no tracker of its own.
+- **Documents** explain the current project and why decisions were made, with every revision kept.
 - **PR threads** provide a place to discuss and link implementation results.
-
-Each work item has a maintained brief describing its purpose, agreed scope, and acceptance criteria. Agents update that brief when meaningful decisions or scope changes occur; the thread retains the discussion and progress.
-
-Work items use these states:
-
-```text
-open → in-progress → verification → closed
-```
-
-An agent waiting for an answer leaves its work item `in-progress`. Waiting is recorded separately as session/request activity. Finishing an agent response does not automatically finish the item.
+- **Ideas** are ordinary Discord discussions; an agent can turn one into Jira issues when asked.
 
 ## Sessions and collaboration
 
@@ -137,8 +136,8 @@ Each harness adapter identifies the exact conversation and handles delivery and 
 | Discord integration | Module in the central server | Translate Discord interactions into server actions and publish shared updates into threads. |
 | Local connector | Python | Maintain a shared authenticated WebSocket, register multiple sessions, deliver requests and results through harness adapters, and serve local MCP tools. |
 | Dashboard API | Part of the central server | Provide snapshots and live updates about projects, sessions, queues, and work. |
-| Dashboard | React / TypeScript, Vite, Tailwind CSS | Live connection diagnostics and an Admin design preview; agent activity and task integrations are planned. |
-| Database | SQLite | Store credentials, session/request records, initiatives, issues/features, versioned documents, relationships, and history. |
+| Dashboard | React / TypeScript, Vite, Tailwind CSS | Live connection diagnostics, a read-only Jira Work page and an Admin design preview; live agent activity is planned. |
+| Database | SQLite | Store credentials, sessions and request history, worker defaults, Jira issue threads, versioned documents, and digest records. Issues themselves live in Jira. |
 | Connection skill | `SKILL.md` and supporting instructions | Launch the local connector and connect the current harness session. |
 
 The backend is one modular application. Discord, dashboard, and connection modules use shared services so that task operations follow the same rules across entry points.
@@ -153,14 +152,14 @@ The dashboard is a visual monitoring interface. Its physical presentation—brow
 Swarm/
 ├── Backend/
 │   └── Swarm.Server/    # ASP.NET Core server
-├── Frontend/            # React dashboard: live Overview and Admin preview
+├── Frontend/            # React dashboard: live Overview, Work page and Admin preview
 ├── Client/             # Local connector, MCP tools, and harness adapters
 ├── skills/             # Session connection skill source
 ├── Paperwork/          # Coursework and project documentation
 └── README.md
 ```
 
-`Client/` contains the local service and CLI; `skills/` contains the connection skill source. The older empty `Skills/` placeholder is unused.
+`Client/` contains the local service and CLI; `skills/` contains the connection skill source.
 
 ## Responsibilities
 
@@ -168,7 +167,7 @@ Swarm/
 | --- | --- |
 | Tadej Gungl | Core backend, SQLite and the data model, client–server WebSocket communication, local connector, harness adapters, MCP, and the connection skill. |
 | Jan Vidovic | Dashboard frontend and Admin design preview. |
-| Aleks Deticek | Discord bot integration; further commands, threads, and published updates are planned. |
+| Aleks Deticek | Discord bot integration: project setup and cleanup commands, roles, and document publishing. |
 
 Tadej's current contribution includes the WebSocket endpoint, connection diagnostics, reusable calculations, HTTP API, and live Overview integration. Named contribution sections and their relationship to the coursework are maintained in [Paperwork/Dokumentacija.md](Paperwork/Dokumentacija.md).
 
