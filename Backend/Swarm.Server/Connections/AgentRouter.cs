@@ -128,10 +128,11 @@ public sealed class AgentRouter(SessionRegistry registry, IAgentEventSink sink, 
                     model = request?.Model,
                     reasoning = request?.Reasoning,
                     // Absent for prompts from people. Lets the receiving agent see that another agent asked.
-                    requestKind = request?.Requester?.Kind,
+                    requestKind = request?.Requester?.Kind ?? request?.Kind,
                     requesterSessionId = request?.Requester?.SessionId,
                     requesterName = request?.Requester?.Name,
-                    parentRequestId = request?.Requester?.ParentRequestId
+                    parentRequestId = request?.Requester?.ParentRequestId,
+                    questionId = request?.QuestionId
                 }
             }, timeout.Token);
 

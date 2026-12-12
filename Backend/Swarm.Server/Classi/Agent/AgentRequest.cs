@@ -6,7 +6,10 @@ public sealed record AgentRequest(
     string Delivery = "queue",
     string? Model = null,
     string? Reasoning = null,
-    AgentRequester? Requester = null
+    AgentRequester? Requester = null,
+    // "answer" for an ask-and-wait answer from a person (QuestionId names the question); null for ordinary prompts.
+    string? Kind = null,
+    long? QuestionId = null
 );
 
 /// <summary>

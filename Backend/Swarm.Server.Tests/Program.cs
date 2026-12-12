@@ -61,6 +61,14 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<TestDiscordChat>();
     builder.Services.AddSingleton<IDiscordChat>(s => s.GetRequiredService<TestDiscordChat>());
     builder.Services.AddSingleton<DiscordChatService>();
+    // Questions post to a recording fake; answers arrive through /test/question/... below.
+    builder.Services.AddSingleton<QuestionRepository>();
+    builder.Services.AddSingleton(new Swarm.Server.Questions.QuestionOptions(TimeSpan.FromHours(24),
+        ReconnectDelay: TimeSpan.Zero));
+    builder.Services.AddSingleton<FakeQuestionDiscord>();
+    builder.Services.AddSingleton<Swarm.Server.Questions.IQuestionDiscord>(s => s.GetRequiredService<FakeQuestionDiscord>());
+    builder.Services.AddSingleton<IMentionDiscord, FakeReplies>();
+    builder.Services.AddSingleton<Swarm.Server.Questions.QuestionService>();
     builder.Services.AddSingleton<ConnectionDiagnostics>();
     builder.Services.AddControllers().AddApplicationPart(typeof(PairingController).Assembly);
     builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("pairing", limiter =>
@@ -96,6 +104,17 @@ if (args.Contains("--serve"))
     app.MapGet("/test/agent/{sender}", async (string sender, SessionRegistry registry) => await registry.AvailableAsync(sender));
     app.MapGet("/test/agent-events", (TestAgentSink sink) => sink.Events.Select(x => new { destination = x.Destination, update = x.Update }).ToArray());
     app.MapGet("/test/chat-sent", (TestDiscordChat chat) => chat.Sent.ToArray());
+    app.MapGet("/test/questions", (FakeQuestionDiscord questions) => questions.Posts.Select(x => new
+    {
+        channelId = x.Channel.Id, messageId = x.MessageId.ToString(), sessionId = x.Agent.SessionId,
+        questionId = x.View.Id, text = x.View.Text, options = x.View.Options
+    }).ToArray());
+    app.MapPost("/test/question/{id}/answer/{user}", async (long id, string user, HttpRequest request,
+        Swarm.Server.Questions.QuestionService questions) =>
+    {
+        using var reader = new StreamReader(request.Body);
+        return Results.Json(await questions.AnswerAsync(id, user, user, await reader.ReadToEndAsync(), "test"));
+    });
     await app.StartAsync();
     Console.WriteLine(app.Urls.Single());
     await app.WaitForShutdownAsync();
@@ -260,6 +279,7 @@ await SwarmAccessChecks.RunAsync();
 await SwarmMentionChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
 await AgentChannelChecks.RunAsync();
+await QuestionChecks.RunAsync();
 
 sealed class TestClock : TimeProvider
 {

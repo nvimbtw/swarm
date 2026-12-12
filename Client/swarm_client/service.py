@@ -33,6 +33,8 @@ AGENT_FIELDS = {
     "agent.send": {"targetSessionId", "prompt", "channelId", "parentRequestId", "notify"},
     "agent.result": {"requestId"},
 }
+# Ask-and-wait question fields. The answer later arrives as a new requestKind "answer" submission.
+QUESTION_FIELDS = {"question", "options", "channelId", "replyToMessageId", "requestId"}
 T3_SUBAGENT_DEPTH = 4
 
 
@@ -307,20 +309,26 @@ class Connector:
             fields = {"channelId", "query", "limit", "afterEmojiId"}
         elif kind in AGENT_FIELDS:
             fields = AGENT_FIELDS[kind]
+        elif kind == "question.ask":
+            fields = QUESTION_FIELDS
         else:
             raise BackendError("invalid_tool_operation")
         payload = {key: request[key] for key in fields if key in request}
         payload["sessionId"] = session["registration"]["sessionId"]
         try:
             # A send waits for Discord and for the target connector's acknowledgment (12 s) on the backend.
-            response = await link.request(kind, payload, **({"timeout": 30} if kind == "agent.send" else {}))
-            if kind in AGENT_FIELDS:
+            # A question waits for Discord (owner access check, post) for up to 12 s on the backend.
+            timeout = {"agent.send": 30, "question.ask": 20}.get(kind)
+            response = await link.request(kind, payload, **({"timeout": timeout} if timeout else {}))
+            if kind in AGENT_FIELDS or kind == "question.ask":
                 # Agent results carry their own request "status"; keep it apart from the RPC status.
                 return {"status": "ok", "result": response["payload"]}
             return {"status": "ok", **response["payload"]}
         except (BackendError, TimeoutError, aiohttp.ClientError, OSError) as error:
             if kind == "agent.send" and (not isinstance(error, BackendError) or str(error) == "connection_lost"):
                 raise BackendError("agent_delivery_unknown_check_results") from None
+            if kind == "question.ask" and (not isinstance(error, BackendError) or str(error) == "connection_lost"):
+                raise BackendError("question_delivery_unknown_check_discord") from None
             if kind == "discord.send" and (not isinstance(error, BackendError) or
                     str(error) in {"connection_lost", "chat_delivery_unknown_check_discord"}):
                 raise BackendError("chat_delivery_unknown_check_discord") from None
