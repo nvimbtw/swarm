@@ -28,6 +28,7 @@ Discord commands:
 | `@swarm <prompt>` (a mention, not a command) | Sends the prompt to your default worker for this channel/thread (or everywhere); as a reply to an agent's message, to that agent. A replied-to message is included as context. |
 | `/setup-worker set\|show\|clear` | Chooses, shows or removes the default session `@swarm` uses. |
 | `/workers` | Privately lists who has which default worker here, and your personal default. |
+| `/spawn harness path [model] [effort] [machine] [mode] [prompt] [default] [name] [project]` | Starts a new T3 Code or Codex conversation in a folder on your own paired machine, connects it as a session, makes it your default worker here (unless `default:no`/`everywhere`) and optionally sends it a first prompt. Owner only. |
 | `/setup-project ProjectName [ProjectKey] [RepositoryUrl] [jira-project]` | Creates the project category with `#initiatives`, the `#jira` forum, `#prs`, `#docs` and `#stats`; `jira-project` links its Jira project (e.g. `SWARM`). An `#agents` channel is added the first time Swarm posts agent activity with no thread of its own, or the daily digest. |
 | `/clean-project ProjectKey` | Deletes the project's channels (forum included) and category. |
 | `/setup-roles` | Creates the default Swarm roles. |
@@ -63,7 +64,7 @@ The coursework explanations include [week 3 diagnostics](Paperwork/weekly/003-di
 
 1. People discuss an idea in a Discord thread. An agent can join the discussion when invoked.
 2. An agent can suggest a breakdown or, when asked, create issues and features from that discussion.
-3. A user opens a coding harness in a local project and invokes `/swarm-connect` to connect that existing session.
+3. A user opens a coding harness in a local project and invokes `/swarm-connect` to connect that existing session, or starts a new connected one on their own machine from Discord with `/spawn`.
 4. The local connector registers the session over its shared authenticated WebSocket connection to the server.
 5. A permitted person or agent sends a request to a connected session through Discord or Swarm's agent tools.
 6. The agent reads the relevant context through MCP, works locally, and posts significant progress, questions, decisions, and results to Discord.

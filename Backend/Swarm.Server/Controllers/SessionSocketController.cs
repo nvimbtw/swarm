@@ -36,7 +36,7 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
         using var sendGate = new SemaphoreSlim(1, 1);
         bool credentialValid = true;
         var chatRequests = new List<Task>();
-        agents.Connect(connectionId, SendCore, () => credentialValid);
+        agents.Connect(connectionId, SendCore, () => credentialValid, identity);
         try
         {
             await Send(new { type = "hello", version = 1, ownerId = identity.OwnerId });
@@ -117,6 +117,9 @@ public sealed class SessionSocketController(PairingService pairing, SessionRegis
                             var agentRequest = message.GetProperty("payload").Deserialize<AgentToolRequest>(JsonOptions)
                                 ?? throw new JsonException("Invalid agent request");
                             chatRequests.Add(HandleAgentTool(requestId!, message.GetProperty("type").GetString()!, agentRequest));
+                            break;
+                        case "agent.spawn.reply":
+                            agents.AcceptSpawnReply(connectionId, message.GetProperty("payload"));
                             break;
                         case "agent.reply":
                         case "agent.event":

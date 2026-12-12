@@ -288,7 +288,9 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.origin = (await asyncio.wait_for(self.backend.stdout.readline(), 15)).decode().strip()
         self.assertTrue(self.origin.startswith("http://127.0.0.1:"), self.origin)
         self.daemon = await CodexDaemon(Path(self.temp.name)).start()
-        self.environment = {key: value for key, value in os.environ.items() if key not in IDENTITY_ENV.values()}
+        # T3CODE_CLI_PATH/T3CODE_HOME would let /spawn reach a real T3 installation: tests use the fixture CLI.
+        self.environment = {key: value for key, value in os.environ.items()
+                            if key not in IDENTITY_ENV.values() and not key.startswith("T3CODE_")}
         await self.start_service()
         self.http = aiohttp.ClientSession()
 
@@ -714,6 +716,119 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("sessions"))["payload"], [])
         status, gone = await self.submit_harness_prompt(session_id, "after settle")
         self.assertEqual((status, gone["error"]), (400, "session_unavailable_or_not_allowed"))
+
+    async def spawn(self, sender="discord-test-owner", **request):
+        default_channel = request.pop("default_channel", None)
+        machine = request.pop("machine", None)
+        async with self.http.post(self.origin + "/test/spawn/" + sender, json={
+            "request": request, "machine": machine, "defaultChannelId": default_channel}) as response:
+            return response.status, await response.json()
+
+    async def test_spawn_starts_registers_and_defaults_new_t3_and_codex_conversations(self):
+        await self.pair()
+        root = Path(self.temp.name)
+        executable = root / "t3"
+        executable.write_text(f"#!{sys.executable}\n" + (Path(__file__).parent / "fixtures/t3_cli.py").read_text())
+        executable.chmod(0o700)
+        state = root / "t3_state.json"
+        existing = "thread:existing:" + str(uuid.uuid4())
+        state.write_text(json.dumps({"id": existing, "workspace": str(root)}))
+        # Nothing tells the service where T3's CLI is (the tests drop T3CODE_*) until a T3 thread connects.
+        connected = await self.call("connect", name="existing-t3", project="swarm", harness="t3", control=True,
+            mode="solo", workspace=str(root), harness_session_id=existing, t3_cli=str(executable))
+        self.assertEqual(connected["status"], "registered", connected)
+        self.assertEqual(json.loads((self.home / "harnesses.json").read_text())["t3"]["cli"], str(executable))
+
+        project = root / "proj"
+        project.mkdir()
+        status, spawned = await self.spawn(harness="t3", path=str(project), mode="solo", default_channel=777)
+        self.assertEqual(status, 200, spawned)
+        machine = json.loads((self.home / "config.json").read_text())["machine_name"]
+        self.assertEqual((spawned["name"], spawned["harness"], spawned["machine"], spawned["projectId"]),
+                         ("proj-t3", "t3", machine, "proj"))
+        self.assertFalse(spawned["mcpReady"])
+        self.assertEqual(spawned["mcpState"], "verify_in_thread")
+        started = [json.loads(line) for line in state.with_suffix(".started").read_text().splitlines()]
+        self.assertEqual(started[0]["workspace"], str(project))
+        self.assertEqual(started[0]["args"], ["--json", "--title", "proj-t3"])
+        self.assertIn("swarm_status", started[0]["message"])  # T3 needs a first message: the neutral opener.
+        thread = next(iter(json.loads(state.read_text())["spawned"]))
+        local = await self.call("status")
+        attachment = next(x for x in local["backends"][0]["sessions"]
+                          if x["registration"]["sessionId"] == spawned["sessionId"])
+        self.assertEqual(attachment["harness_session_id"], thread)
+        self.assertEqual(spawned["sessionId"], stable_session_id(
+            json.loads((self.home / "config.json").read_text())["machine_id"], "discord-test-owner",
+            self.origin, "t3", thread))
+        async with self.http.get(self.origin + "/test/worker/discord-test-owner/777") as response:
+            self.assertEqual(await response.json(), spawned["sessionId"])
+        # The first prompt takes the /agent path to the new thread and its result comes back.
+        _, queued = await self.submit_harness_prompt(spawned["sessionId"], "first spawned prompt")
+        self.assertEqual(queued["status"], "queued", queued)
+        event = await self.terminal_event(queued["requestId"])
+        self.assertEqual(event["status"], "completed", event)
+        self.assertIn("T3 final answer", event["output"])
+        # The spawned thread verifies MCP once its stdio server reaches the connector.
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        params = StdioServerParameters(**attachment["mcp"]["server_config"],
+                                       env={**self.environment, "T3CODE_THREAD_ID": thread})
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                result = await client.call_tool("swarm_status")
+                self.assertEqual(json.loads(result.content[0].text)["session"]["sessionId"], spawned["sessionId"])
+
+        # Model and effort go to T3 with the provider the model implies.
+        status, opus = await self.spawn(harness="t3", path=str(project), mode="swarm", name="Opus agent",
+                                        model="claude-opus-5-5", reasoning="high")
+        self.assertEqual(status, 200, opus)
+        self.assertEqual((opus["name"], opus["mode"], opus["model"]), ("Opus agent", "swarm", "claude-opus-5-5"))
+        args = json.loads(state.with_suffix(".started").read_text().splitlines()[-1])["args"]
+        self.assertEqual(args, ["--json", "--title", "Opus agent", "--provider", "claudeAgent",
+                                "--model", "claude-opus-5-5", "--option", "effort=high"])
+
+        # Owner only: other members have no machine to spawn on, and cannot name this one.
+        machine_id = json.loads((self.home / "config.json").read_text())["machine_id"]
+        for sender in ("other-user", "outsider"):
+            status, refused = await self.spawn(sender, harness="t3", path=str(project), mode="swarm", machine=machine_id)
+            self.assertEqual((status, refused["error"]), (400, "machine_not_found"))
+        # Path validation happens on the machine; T3's own refusal keeps its message.
+        (root / "file.txt").write_text("x")
+        outside = root / "outside"
+        outside.mkdir()
+        for path, error in ((str(root / "missing"), "spawn_path_not_found"),
+                            (str(root / "file.txt"), "spawn_path_not_a_directory"),
+                            ("relative/proj", "spawn_path_must_be_absolute")):
+            status, refused = await self.spawn(harness="t3", path=path)
+            self.assertEqual((status, refused["error"], refused["started"]), (400, error, False))
+        status, refused = await self.spawn(harness="t3", path=str(outside))
+        self.assertEqual(status, 400)
+        self.assertTrue(refused["error"].startswith("t3_path_not_in_a_t3_project: No T3 Code project matches"), refused)
+        self.assertEqual(len(json.loads(state.read_text())["spawned"]), 2)
+
+        # Codex: a new daemon thread with the chosen model and effort, MCP verified like connect.
+        async with self.http.get(self.origin + "/test/spawn-models/discord-test-owner/codex") as response:
+            self.assertEqual(await response.json(), ["test-model"])
+        status, refused = await self.spawn(harness="codex", path=str(project), model="not-a-model")
+        self.assertEqual((status, refused["error"]), (400, "unsupported_model_or_reasoning"))
+        status, codex = await self.spawn(harness="codex", path=str(project), model="test-model", reasoning="high")
+        self.assertEqual(status, 200, codex)
+        self.assertEqual((codex["name"], codex["harness"], codex["model"]), ("proj-codex", "codex", "test-model"))
+        self.assertTrue(codex["mcpReady"], codex)
+        calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+        starts = [c for c in calls if c["method"] == "thread/start"]
+        self.assertEqual([c["params"] for c in starts], [{"cwd": str(project), "model": "test-model"}])
+        self.assertIn({"threadId": next(c["params"]["threadId"] for c in calls if c["method"] == "thread/name/set"),
+                       "effort": "high"}, [c["params"] for c in calls if c["method"] == "thread/settings/update"])
+        self.assertIn("proj-codex", [c["params"]["name"] for c in calls if c["method"] == "thread/name/set"])
+        _, queued = await self.submit_harness_prompt(codex["sessionId"], "codex first prompt")
+        event = await self.terminal_event(queued["requestId"])
+        self.assertEqual(event["status"], "completed", event)
+        self.assertIn("codex first prompt", event["output"])
+        remote = await self.call("sessions")
+        self.assertEqual(len(remote["payload"]), 4)
+        self.assertNotIn(str(project), json.dumps(remote))  # Paths stay on the machine.
 
     async def test_connector_restart_keeps_the_conversation_session_id(self):
         await self.pair()

@@ -1,6 +1,7 @@
 """A real Unix-socket WebSocket server implementing deterministic Codex replies."""
 import json
 import asyncio
+import uuid
 from aiohttp import web
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -17,6 +18,7 @@ class CodexDaemon:
         self.mcp_config = {"unrelated": {"command": "preserve-me"}}
         self.mcp_active_config = {}
         self.mcp_clients = {}
+        self.cwds = {}  # Threads created with thread/start, by ID.
 
     async def start(self):
         self.socket.parent.mkdir(parents=True, exist_ok=True)
@@ -106,9 +108,13 @@ class CodexDaemon:
                 result = await self.mcp_request(thread, "call", params)
             elif method == "thread/read":
                 unloaded = (self.root / "unloaded").exists()
-                result = {"thread": {"id": thread, "cwd": str(self.root), "model": "test-model",
+                result = {"thread": {"id": thread, "cwd": self.cwds.get(thread, str(self.root)), "model": "test-model",
                     "reasoningEffort": "medium", "canAcceptDirectInput": None if unloaded else True,
                     "status": {"type": "notLoaded" if unloaded else "active" if busy else "idle"}}}
+            elif method == "thread/start":
+                thread = str(uuid.uuid4())
+                self.cwds[thread] = params["cwd"]
+                result = {"thread": {"id": thread, "cwd": params["cwd"]}, "model": params.get("model") or "test-model"}
             elif method == "model/list":
                 result = {"data": [{"model": "test-model", "displayName": "Test model",
                     "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}]}
