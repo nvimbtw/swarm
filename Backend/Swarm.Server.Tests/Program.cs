@@ -53,6 +53,9 @@ if (args.Contains("--serve"))
     builder.Services.AddSingleton<TestAgentSink>();
     builder.Services.AddSingleton<IAgentEventSink>(s => s.GetRequiredService<TestAgentSink>());
     builder.Services.AddSingleton<AgentRouter>();
+    builder.Services.AddSingleton<WorkerDefaultRepository>();
+    builder.Services.AddSingleton<WorkerDefaults>();
+    builder.Services.AddSingleton<AgentSpawner>();
     builder.Services.AddSingleton<AgentDelegation>();
     builder.Services.AddSingleton(AgentDelegationOptions.From(builder.Configuration));
     builder.Services.AddSingleton<TestDiscordChat>();
@@ -91,6 +94,24 @@ if (args.Contains("--serve"))
         catch (AgentRequestException error) { return Results.Json(new { error = error.Message }, statusCode: 400); }
     });
     app.MapGet("/test/agent/{sender}", async (string sender, SessionRegistry registry) => await registry.AvailableAsync(sender));
+    // /spawn without Discord: the same AgentSpawner path, then the default worker the command would save.
+    app.MapPost("/test/spawn/{sender}", async (string sender, TestSpawn request, AgentSpawner spawner, WorkerDefaults defaults) =>
+    {
+        try
+        {
+            var machine = spawner.ResolveMachine(sender, request.Machine);
+            var outcome = await spawner.SpawnAsync(sender, machine, request.Request);
+            if (request.DefaultChannelId is { } channel)
+                await defaults.SetAsync(sender, channel, WorkerScope.Here, outcome.SessionId);
+            return Results.Json(new { outcome.SessionId, outcome.Name, outcome.Harness, outcome.Model, outcome.Mode,
+                outcome.ProjectId, machine = outcome.Machine.MachineName, outcome.McpReady, outcome.McpState });
+        }
+        catch (SpawnException error) { return Results.Json(new { error = error.Message, started = error.Started }, statusCode: 400); }
+    });
+    app.MapGet("/test/spawn-models/{sender}/{harness}", async (string sender, string harness, AgentSpawner spawner) =>
+        (await spawner.ModelsAsync(sender, spawner.ResolveMachine(sender, null), harness)).Select(m => m.Id).ToArray());
+    app.MapGet("/test/worker/{sender}/{channel}", async (string sender, ulong channel, WorkerDefaults defaults) =>
+        (await defaults.ResolveAsync(sender, channel)).Session?.SessionId);
     app.MapGet("/test/agent-events", (TestAgentSink sink) => sink.Events.Select(x => new { destination = x.Destination, update = x.Update }).ToArray());
     app.MapGet("/test/chat-sent", (TestDiscordChat chat) => chat.Sent.ToArray());
     await app.StartAsync();
@@ -115,6 +136,7 @@ Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be dis
 Check(commandNames.Contains("work"), "Work command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 Check(commandNames.Contains("track"), "Track command must be discoverable");
+Check(commandNames.Contains("spawn"), "Spawn command must be discoverable");
 
 var clock = new TestClock();
 using var testDatabase = new TestDatabase();
@@ -253,7 +275,10 @@ await JiraChecks.RunAsync();
 await SessionLifecycleChecks.RunAsync();
 await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();
+await SpawnChecks.RunAsync();
 await IssueThreadChecks.RunAsync(commands);
+
+sealed record TestSpawn(SpawnRequest Request, string? Machine = null, ulong? DefaultChannelId = null);
 
 sealed class TestClock : TimeProvider
 {

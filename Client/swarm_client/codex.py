@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .codex_rpc import CodexError, CodexRpc
-from .harness import EmitUpdate, prompt_text
+from .harness import EmitUpdate, StartedConversationError, prompt_text
 from .mcp_setup import ensure_mcp
 from .protocol import MAX_SESSIONS, delivery_failure
 
@@ -59,9 +59,7 @@ class CodexAdapter:
             return {"alive": False}
         return {"alive": True, "model": thread.get("model")}
 
-    async def describe(self, session):
-        await self.attach(session)
-        thread = (await self.rpc.call("thread/read", {"threadId": session["harness_session_id"]}))["thread"]
+    async def catalog(self):
         models, cursor = [], None
         for _ in range(5):
             result = await self.rpc.call("model/list", {"cursor": cursor, "limit": 100})
@@ -73,8 +71,44 @@ class CodexAdapter:
             cursor = result.get("nextCursor")
             if not cursor:
                 break
+        return models[:100]
+
+    async def describe(self, session):
+        await self.attach(session)
+        thread = (await self.rpc.call("thread/read", {"threadId": session["harness_session_id"]}))["thread"]
         return {"model": thread.get("model"), "reasoning": thread.get("reasoningEffort"),
-                "models": models[:100], "deliveryModes": ["queue", "inject"]}
+                "models": await self.catalog(), "deliveryModes": ["queue", "inject"]}
+
+    async def start(self, workspace, name, model=None, effort=None):
+        """Start a new, empty thread on this daemon in `workspace`; returns its thread ID.
+
+        The thread stays loaded on the shared daemon, so `codex resume <id>` opens it locally."""
+        await self.rpc.connect()
+        if model or effort:
+            models = await self.catalog()
+            if model and not any(m["id"] == model for m in models):
+                raise CodexError("unsupported_model_or_reasoning")
+            if effort and not any(effort in m["reasoning"] for m in models if not model or m["id"] == model):
+                raise CodexError("unsupported_model_or_reasoning")
+        try:
+            # Starting loads the thread's configuration and MCP servers, which can take longer than a read.
+            result = await self.rpc.call("thread/start", {"cwd": workspace, **({"model": model} if model else {})},
+                                         timeout=30)
+            thread_id = result["thread"]["id"]
+        except CodexError as error:
+            if str(error) == "delivery_unknown":
+                raise CodexError("codex_start_unconfirmed_check_codex") from None
+            raise CodexError("codex_start_failed") from None
+        if effort:
+            try:
+                await self.rpc.call("thread/settings/update", {"threadId": thread_id, "effort": effort})
+            except CodexError:
+                raise StartedConversationError("codex_effort_not_applied") from None
+        try:
+            await self.rpc.call("thread/name/set", {"threadId": thread_id, "name": name})
+        except CodexError:
+            pass  # The name is a local convenience; Swarm already knows the session by its own name.
+        return thread_id
 
     async def submit(self, session, request, emit, is_current=lambda: True, acknowledged=None):
         options = await self.describe(session)

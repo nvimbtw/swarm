@@ -23,6 +23,7 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `SessionRegistry` | Installation ownership, reconnect rebinding, Solo/Swarm availability. |
 | `AgentRouter` | Request admission, acknowledgment waiters, authenticated event routing. |
 | `AgentCommand`, `AgentAutocomplete` | Discord interaction and caller-scoped choices. |
+| `SpawnCommand`, `AgentSpawner` | `/spawn`: owner-only machine choice, `agent.spawn` exchange, default worker and first prompt. |
 | `AgentDiscordPublisher` | Bounded Discord publication outside the socket receive loop. |
 | `DiscordChatService`, `DiscordChatClient` | Session/transport binding, Discord permission checks, history, posting and reactions. |
 
@@ -150,6 +151,42 @@ Subsequent `agent.event` envelopes have fresh envelope IDs but retain the origin
 
 The Discord command creates a public prompt receipt before calling the router. The router retains the original prompt, receipt message ID, and Discord destination and accepts replies/events only from the selected session's authenticated connection. Automatic replies reference that receipt with `fail_if_not_exists=false` and retain a bounded prompt excerpt if the receipt has been deleted. Client events cannot override either prompt or receipt ID. A client cannot redirect results by supplying a channel or sender in an event. Authorization is checked at submission and again locally before queued delivery. `solo` requires the paired owner; `swarm` also allows active members of the session's provisioned project (read live from `Member`, so revocation is immediate), and falls back to owner only when the project isn't provisioned for the owner. The session picker offers only sessions passing the same check. Credential replacement is checked even on otherwise idle sockets.
 
+## Starting conversations (`/spawn`)
+
+`/spawn` asks a connector to start a new conversation and connect it. The backend sends it on the chosen machine's own authenticated socket; the router records each socket's paired installation identity and lists a caller's machines from the sockets whose credential belongs to that caller. A spawn is refused (`spawn_owner_only`) unless the socket's paired owner is the Discord sender, in any mode, and the connector checks the sender against its own credential again.
+
+```json
+{
+  "version": 1,
+  "id": "request-uuid",
+  "type": "agent.spawn",
+  "payload": {
+    "requestId": "request-uuid",
+    "senderId": "verified-discord-user-id",
+    "harness": "t3",
+    "path": "/home/you/project",
+    "mode": "solo",
+    "model": null,
+    "reasoning": null,
+    "name": null,
+    "project": null
+  }
+}
+```
+
+`harness` is `t3` or `codex`. `path` is the folder the user typed; the connector requires an absolute path to an existing directory and resolves it. `name` defaults to `<folder>-<harness>` and `project` to the folder's saved project label, else the folder name. The connector answers with `agent.spawn.reply`, the same envelope ID and `payload.requestId`:
+
+| Reply `status` | Payload |
+| --- | --- |
+| `spawned` | `sessionId`, `name`, `harness`, `projectId`, `mode`, `model`, and `mcp` (`ready`, `state`, optional `error`, `server`). |
+| `failed` | `error`. `started: true` means the conversation exists locally but could not be registered or set up; it is never started twice. |
+| `unknown` | `error: spawn_unconfirmed_check_local_harness`: the connector's own 80-second bound ran out. |
+| `available` | For `agent.spawn.options` (`harness` only): `models` (`id`, `name`, `reasoning`), empty for T3. |
+
+The connector starts the conversation (T3: `thread start`, 30 s bound; Codex: `thread/start`, then `thread/settings/update` for the effort and `thread/name/set`), then runs the same attach and `session.register` path as `connect` (20 s bound) and the same MCP setup (25 s bound). It replies only after `session.registered`, so the backend finds the session in its registry. The backend waits 90 seconds for `agent.spawn` and 12 seconds for `agent.spawn.options` (Discord autocomplete stops after two). A timeout or lost connection reports `spawn_unconfirmed_check_your_machine` and nothing is retried. At most four spawn exchanges per connection are outstanding.
+
+Paths and native thread IDs stay on the machine: the reply carries none. The Discord command shows the typed folder. A first `/spawn` prompt is an ordinary `agent.submit` from the backend after the reply, with a public receipt, so its result follows the rules below. Spawns are not stored in `WorkRequest`; the first prompt is.
+
 ## Codex delivery ownership
 
 The daemon's control socket requires HTTP WebSocket Upgrade. It is not the JSONL transport of `codex app-server --listen stdio://`. Initialization opts into the experimental API required by the native queue methods. Attachment verifies `thread/read`, live `canAcceptDirectInput`, workspace identity, and `thread/queue/list` before subscribing with `thread/resume`. Stored history on another process is never resumed to manufacture a controllable session.
@@ -180,7 +217,7 @@ The adapter identifies a T3 thread by exact ID and checks its worktree path or p
 | Local queued requests | 20 waiting requests per native thread, in addition to its running request. |
 | Backend outstanding requests | 100 per connection, 1,000 globally, including description lookups. |
 | Backend acknowledgment wait | 12 seconds; Discord autocomplete uses a shorter two-second caller deadline. |
-| Codex RPC wait | Eight seconds; a timeout of a mutating request is ambiguous. |
+| Codex RPC wait | Eight seconds (30 for `thread/start` during `/spawn`); a timeout of a mutating request is ambiguous. |
 | Backend live request correlation | Pruned after 24 hours when new work is admitted; lost on backend restart. SQLite request/event history remains. |
 | Connector duplicate cache | Up to 500 recent acknowledgments plus in-flight entries, per live backend connection. |
 | Discord publication queue | 256 events; bounded backpressure. |
