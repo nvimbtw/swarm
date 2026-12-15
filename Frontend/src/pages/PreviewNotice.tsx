@@ -16,8 +16,8 @@ export function PreviewNotice({ title }: { title: string }) {
       <div className="max-w-[62ch] pt-2">
         <p className="font-display text-xl text-ink">Not built yet</p>
         <p className="mt-3 text-sm leading-relaxed text-ink-secondary">
-          Sessions are not built yet. Work shows live Jira issues for mapped projects, Overview
-          shows live connections from the server, and Admin remains a preview with demo data.
+          Sessions are not built yet. Work and Admin show live Jira issues for mapped projects,
+          and Overview shows live connections from the server.
         </p>
         <div className="mt-6 flex flex-wrap items-center gap-2">
           <Link to="/work" className={buttonClass('primary')}>

@@ -40,8 +40,8 @@ export function PrivacyPage() {
       <p>
         Overview requests connection diagnostics from the configured Swarm server, including
         connection identifiers, timestamps, durations, and message counts. Message contents are
-        not displayed. Work requests configured project mappings and Jira issue summaries from the
-        backend. Admin uses demo data. The dashboard does not collect analytics, set cookies, or
+        not displayed. Work and Admin request configured project mappings and Jira issue summaries
+        from the backend. The dashboard does not collect analytics, set cookies, or
         ask you to sign up. It loads no third-party scripts.
       </p>
       <h2>Hosting</h2>

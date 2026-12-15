@@ -1,22 +1,11 @@
-import { useReducer } from 'react'
 import { Link } from 'react-router-dom'
-import {
-  initiatives,
-  nowRequest,
-  requests,
-  sessionById,
-  sessions,
-  workItems,
-  history,
-} from '../data/fixtures'
-import { adminReducer, groupWorkItems, initialAdminState } from '../lib/admin-state'
 import { buttonClass } from '../components/ui/button'
-import { PauseIcon, PlayIcon } from '../components/ui/icons'
+import { EmptyState } from '../components/ui/EmptyState'
 import { PageHeader } from '../components/ui/PageHeader'
-import { QueuePanel } from '../components/admin/QueuePanel'
-import { SessionList } from '../components/admin/SessionList'
 import { Workbench } from '../components/admin/Workbench'
 import { usePageMeta } from '../lib/document-meta'
+import { categoryTone, groupByAssignee, groupJiraWork, jiraCounts } from '../lib/jira'
+import { useJiraDashboard } from '../lib/use-jira'
 
 function enterDisplayFullscreen() {
   const request = document.documentElement.requestFullscreen?.()
@@ -24,84 +13,123 @@ function enterDisplayFullscreen() {
 }
 
 export function AdminPage() {
-  // The preview opens with the waiting request selected so the queue-to-workbench
-  // relationship (and the steel marker) is visible in the default picture.
-  const [state, dispatch] = useReducer(adminReducer, {
-    ...initialAdminState,
-    selectedItemId: '409',
-  })
+  const { projects, projectKey, result, loading, error, selectProject, retry } = useJiraDashboard()
 
   usePageMeta({
-    title: 'Admin · Swarm',
-    description: 'Design preview of the Swarm queue, sessions, and workbench using demo data.',
+    title: 'Admin - Swarm',
+    description: 'Live Jira issues for configured Swarm projects.',
     path: '/admin',
   })
 
-  const groups = groupWorkItems(initiatives, workItems, state.collapsedGroupIds)
-  const allCollapsed = state.collapsedGroupIds.length === initiatives.length
+  const items = result?.items ?? []
+  const counts = jiraCounts(items)
+  const groups = groupJiraWork(items)
+  const assignees = groupByAssignee(items)
 
   return (
     <>
       <PageHeader
         title="Admin"
+        stats={
+          result
+            ? [
+                { value: counts.open, label: 'open' },
+                { value: counts.inProgress, label: 'in progress' },
+                { value: counts.done, label: 'done' },
+              ]
+            : []
+        }
         actions={
           <>
             <Link to="/display" onClick={enterDisplayFullscreen} className={buttonClass('quiet')}>
               Display mode
             </Link>
-            <button
-              type="button"
-              onClick={() => dispatch({ type: 'toggle-queue' })}
-              className={buttonClass('primary')}
-              aria-pressed={state.queuePaused}
-            >
-              {state.queuePaused ? <PlayIcon /> : <PauseIcon />}
-              {state.queuePaused ? 'Resume queue' : 'Pause queue'}
-            </button>
+            {projects.length > 1 ? (
+              <label className="flex items-center gap-2 text-sm text-ink-secondary">
+                <span>Project</span>
+                <select
+                  value={projectKey}
+                  onChange={(event) => selectProject(event.target.value)}
+                  className="h-11 rounded-control border border-line bg-surface px-3 text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:h-10"
+                >
+                  {projects.map((project) => (
+                    <option key={project.key} value={project.key}>
+                      {project.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
           </>
         }
       />
 
       <p className="mb-6 border-l-2 border-line-strong py-0.5 pl-3 text-xs leading-relaxed text-ink-muted">
-        Sessions, queue, work, and the controls on this page are demo data and only change this
-        preview. The connection count is live from the server; Overview lists each connection.
+        Jira issues for mapped projects load live from the Swarm server.
       </p>
 
-      <div className="grid gap-10 xl:grid-cols-[360px_minmax(0,1fr)] xl:gap-12">
-        <div className="grid min-w-0 content-start gap-10 md:grid-cols-[minmax(0,1fr)_280px] xl:grid-cols-1 xl:gap-10">
-          <QueuePanel
-            tab={state.tab}
-            onTabChange={(id) =>
-              dispatch({ type: 'set-tab', tab: id === 'history' ? 'history' : 'queue' })
-            }
-            paused={state.queuePaused}
-            nowRequest={nowRequest}
-            requests={requests}
-            history={history}
-            sessionFor={(request) => sessionById(request.sessionId)}
-            selectedItemId={state.selectedItemId}
-            onSelectItem={(id) => dispatch({ type: 'select-item', id })}
-          />
-          <SessionList sessions={sessions} />
+      {loading ? (
+        <p role="status" className="rounded-sheet border border-line bg-surface px-4 py-4 text-sm text-ink-muted">
+          Loading Jira issues
+        </p>
+      ) : error ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-sheet border border-line bg-surface px-4 py-4 text-sm text-danger"
+        >
+          <p>Could not load issues: {error}</p>
+          <button type="button" onClick={retry} className={buttonClass('quiet')}>
+            Try again
+          </button>
         </div>
-
-        <Workbench
-          groups={groups}
-          itemCount={workItems.length}
-          allCollapsed={allCollapsed}
-          selectedItemId={state.selectedItemId}
-          onSelectItem={(id) => dispatch({ type: 'select-item', id })}
-          onToggleGroup={(id) => dispatch({ type: 'toggle-group', id })}
-          onToggleAll={() =>
-            allCollapsed
-              ? dispatch({ type: 'expand-all-groups' })
-              : dispatch({
-                  type: 'set-groups-collapsed',
-                  ids: initiatives.map((initiative) => initiative.id),
-                })
-          }
+      ) : !result ? (
+        <EmptyState
+          title="No Jira projects configured"
+          body="Projects with a Jira project key configured on the server appear here."
         />
-      </div>
+      ) : items.length === 0 ? (
+        <EmptyState title="No Jira issues found" body="This mapped Jira project has no issues yet." />
+      ) : (
+        <div className="grid gap-10 xl:grid-cols-[280px_minmax(0,1fr)] xl:gap-12">
+          <div className="grid min-w-0 content-start gap-8">
+            <section aria-label="Status breakdown" className="rounded-sheet border border-line bg-surface p-4">
+              <h2 className="font-display text-lg font-medium text-ink">Status</h2>
+              <dl className="mt-3 flex flex-col gap-2 text-sm">
+                {[
+                  { label: 'To do', value: counts.todo, category: 'To Do' },
+                  { label: 'In progress', value: counts.inProgress, category: 'In Progress' },
+                  { label: 'Done', value: counts.done, category: 'Done' },
+                ].map((row) => (
+                  <div key={row.label} className="flex items-baseline justify-between gap-3">
+                    <dt className={categoryTone(row.category)}>{row.label}</dt>
+                    <dd className="figure text-ink">{row.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+
+            <section aria-label="Assignees">
+              <div className="flex items-baseline justify-between gap-3">
+                <h2 className="font-display text-lg font-medium text-ink">Assignees</h2>
+                <span className="text-xs text-ink-muted">{assignees.length}</span>
+              </div>
+              <ul className="mt-2 flex flex-col">
+                {assignees.map((group) => (
+                  <li
+                    key={group.name}
+                    className="flex items-baseline justify-between gap-3 border-b border-line py-2 text-sm last:border-b-0"
+                  >
+                    <span className="min-w-0 truncate text-ink">{group.name}</span>
+                    <span className="tag shrink-0 text-xs text-ink-muted">{group.items.length}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          </div>
+
+          <Workbench groups={groups} itemCount={items.length} />
+        </div>
+      )}
     </>
   )
 }
