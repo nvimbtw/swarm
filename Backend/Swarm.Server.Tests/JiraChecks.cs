@@ -73,7 +73,7 @@ static class JiraChecks
             content[4]!["content"]![0]!["text"]!.GetValue<string>() == "var x = 1;", "Code blocks keep language and text");
 
         string back = AdfMarkdown.ToMarkdown(JsonSerializer.SerializeToElement(adf));
-        const string expected = """
+        string expected = """
             # Goal
 
             Ship **search** with *filters*, `code`, ~~old~~ and [docs](https://example.com/a). Second line joins the paragraph.
@@ -92,7 +92,7 @@ static class JiraChecks
             > quoted text
 
             ---
-            """;
+            """.ReplaceLineEndings("\n");
         Check(back == expected, "ADF converts back to equivalent Markdown:\n" + back);
         Check(AdfMarkdown.ToMarkdown(JsonSerializer.SerializeToElement(AdfMarkdown.ToAdf(back))) == expected,
             "Markdown → ADF → Markdown is stable");

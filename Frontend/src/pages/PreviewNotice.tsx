@@ -16,12 +16,17 @@ export function PreviewNotice({ title }: { title: string }) {
       <div className="max-w-[62ch] pt-2">
         <p className="font-display text-xl text-ink">Not built yet</p>
         <p className="mt-3 text-sm leading-relaxed text-ink-secondary">
-          Admin has the queue, sessions, and work board with demo data. Overview shows live
-          connections from the server.
+          Sessions are not built yet. Work shows live Jira issues for mapped projects, Overview
+          shows live connections from the server, and Admin remains a preview with demo data.
         </p>
-        <Link to="/admin" className={buttonClass('primary', 'mt-6')}>
-          Go to Admin
-        </Link>
+        <div className="mt-6 flex flex-wrap items-center gap-2">
+          <Link to="/work" className={buttonClass('primary')}>
+            Open Work
+          </Link>
+          <Link to="/overview" className={buttonClass('quiet')}>
+            Overview
+          </Link>
+        </div>
       </div>
     </>
   )
@@ -41,8 +46,8 @@ export function NotFoundPage() {
         <p className="text-sm leading-relaxed text-ink-secondary">
           The address does not match a page on this dashboard.
         </p>
-        <Link to="/admin" className={buttonClass('primary', 'mt-6')}>
-          Go to Admin
+        <Link to="/overview" className={buttonClass('primary', 'mt-6')}>
+          Go to Overview
         </Link>
       </div>
     </>

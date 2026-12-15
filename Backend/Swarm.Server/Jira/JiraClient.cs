@@ -106,6 +106,10 @@ public sealed class JiraClient
         await SendAsync(HttpMethod.Post, $"rest/api/3/issue/{Uri.EscapeDataString(key)}/transitions",
             new JsonObject { ["transition"] = new JsonObject { ["id"] = transitionId } }, "item_not_found", ct);
 
+    /// <summary>Permanently deletes an issue in Jira. Issues with subtasks are kept by Jira.</summary>
+    public async Task DeleteIssueAsync(string key, CancellationToken ct) =>
+        await SendAsync(HttpMethod.Delete, $"rest/api/3/issue/{Uri.EscapeDataString(key)}", null, "item_not_found", ct);
+
     public async Task<JiraSearchPage> SearchAsync(string jql, int limit, string? pageToken, CancellationToken ct)
     {
         var request = new JsonObject

@@ -45,6 +45,9 @@ public static class SwarmServiceExtensions
             // The tracker is a singleton; pooled-connection rotation replaces handler rotation.
             .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
         services.AddSingleton<IIssueTracker, JiraTracker>();
+        services.AddSingleton(JiraDoneCleanupOptions.From(configuration));
+        services.AddSingleton<JiraDoneCleanupService>();
+        services.AddHostedService<JiraDoneCleanupWorker>();
 
         // One Discord thread per Jira issue (#jira forum posts), refreshed by tool writes and Jira webhooks.
         services.AddSingleton<IIssueThreadDiscord, IssueThreadDiscordClient>();

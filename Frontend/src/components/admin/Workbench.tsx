@@ -2,7 +2,7 @@ import type { WorkGroup, WorkItem } from '../../lib/admin-state'
 import { cn } from '../../lib/cn'
 import { buttonClass } from '../ui/button'
 import { EmptyState } from '../ui/EmptyState'
-import { ChevronRightIcon, ExternalIcon } from '../ui/icons'
+import { ChevronRightIcon } from '../ui/icons'
 import { StateWord } from '../ui/StateWord'
 
 interface WorkItemRowProps {
@@ -18,7 +18,7 @@ function WorkItemRow({ item, selected, onSelect }: WorkItemRowProps) {
       onClick={onSelect}
       aria-current={selected ? 'true' : undefined}
       className={cn(
-        'relative flex w-full items-start gap-3 rounded-control px-3 py-2.5 text-left transition-colors duration-[var(--duration-fast)]',
+        'relative flex w-full items-start gap-3 rounded-control px-3 py-2.5 text-left transition-colors duration-[var(--duration-fast)] active:bg-selected',
         selected ? 'bg-selected' : 'hover:bg-hover',
       )}
     >
@@ -80,7 +80,7 @@ export function Workbench({
                   aria-expanded={!group.collapsed}
                   aria-controls={panelId}
                   onClick={() => onToggleGroup(group.id)}
-                  className="flex w-full items-baseline gap-2 py-2 text-left"
+                  className="flex min-h-11 w-full items-baseline gap-2 py-2 text-left text-ink transition-colors duration-[var(--duration-fast)] hover:text-primary active:text-primary"
                 >
                   <ChevronRightIcon
                     className={cn(
@@ -88,7 +88,7 @@ export function Workbench({
                       !group.collapsed && 'rotate-90',
                     )}
                   />
-                  <span className="font-display text-lg font-medium text-ink">{group.name}</span>
+                  <span className="font-display text-lg font-medium">{group.name}</span>
                   <span className="text-xs text-ink-muted">{group.count}</span>
                 </button>
               </h3>
@@ -110,17 +110,6 @@ export function Workbench({
                   <EmptyState
                     title="No documentation items yet"
                     body="Create one from a #docs thread."
-                    action={
-                      <a
-                        href="https://discord.com"
-                        target="_blank"
-                        rel="noreferrer"
-                        className={buttonClass('quiet')}
-                      >
-                        Open #docs
-                        <ExternalIcon />
-                      </a>
-                    }
                   />
                 )}
               </div>

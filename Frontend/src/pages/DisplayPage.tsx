@@ -22,7 +22,7 @@ const EXIT_VISIBLE_MS = 5000
 // Touch targets on the Pi screen need at least 44px.
 const touch = 'h-11 px-4'
 const tile =
-  'flex min-h-0 flex-col items-center justify-center gap-1 rounded-sheet border border-line bg-surface/85 p-3 text-center transition-colors duration-[var(--duration-fast)] hover:bg-hover active:bg-selected'
+  'flex min-h-0 flex-col items-center justify-center gap-1 rounded-sheet border border-line bg-surface p-3 text-center transition-colors duration-[var(--duration-fast)] hover:bg-hover active:bg-selected'
 
 function personData(owner: string) {
   const own = sessions.filter((session) => session.owner === owner)
@@ -76,7 +76,8 @@ function Menu({ onOpen }: { onOpen: (owner: string) => void }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <div className="grid min-h-0 flex-1 grid-cols-4 gap-3">
+      <h1 className="sr-only">Swarm display</h1>
+      <div className="grid min-h-0 flex-1 auto-rows-fr grid-cols-2 gap-3 sm:grid-cols-4">
         {owners.map((owner) => (
           <PersonTile key={owner} owner={owner} onOpen={() => onOpen(owner)} />
         ))}
@@ -143,7 +144,7 @@ function Board({ owner, onBack }: { owner: string; onBack: () => void }) {
         </button>
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-4 gap-3">
+      <div className="grid min-h-0 flex-1 auto-rows-fr grid-cols-2 gap-3 sm:grid-cols-4">
         {COLUMNS.map((state) => {
           const column = items.filter((item) => item.state === state)
           return (
@@ -180,24 +181,25 @@ function StatusBar() {
     return () => window.clearTimeout(timer)
   }, [showExit])
 
+  const statusText =
+    (status.tone === 'live' ? 'Connected to Swarm' : status.note ?? 'Connecting to server') +
+    (status.count !== null ? ` · ${status.count} ${status.noun}` : '') +
+    ' · people and work are demo data'
+
   return (
     <footer className="relative flex h-11 shrink-0 items-center justify-between gap-3">
       <button
         type="button"
         onClick={() => setShowExit((shown) => !shown)}
         aria-expanded={showExit}
-        aria-label="Show display options"
+        aria-label={`${statusText}. Show display options`}
         className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-xs"
       >
         <span
           aria-hidden="true"
           className={cn('size-2 shrink-0 rounded-full', status.tone === 'live' ? 'bg-success' : 'bg-warning')}
         />
-        <span className="truncate text-ink-secondary">
-          {status.tone === 'live' ? 'Connected to Swarm' : status.note}
-          {status.count !== null ? ` · ${status.count} ${status.noun}` : ''}
-          {' · people and work are demo data'}
-        </span>
+        <span className="truncate text-ink-secondary">{statusText}</span>
       </button>
       {showExit ? (
         <Link

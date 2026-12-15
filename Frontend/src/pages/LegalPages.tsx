@@ -35,13 +35,14 @@ export function PrivacyPage() {
     <LegalPage
       title="Privacy"
       path="/privacy"
-      description="What the Swarm Admin preview does and does not collect."
+      description="What the Swarm dashboard does and does not collect."
     >
       <p>
         Overview requests connection diagnostics from the configured Swarm server, including
         connection identifiers, timestamps, durations, and message counts. Message contents are
-        not displayed. Admin uses demo data. The dashboard does not collect analytics, set cookies,
-        or ask you to sign up. It loads no third-party scripts.
+        not displayed. Work requests configured project mappings and Jira issue summaries from the
+        backend. Admin uses demo data. The dashboard does not collect analytics, set cookies, or
+        ask you to sign up. It loads no third-party scripts.
       </p>
       <h2>Hosting</h2>
       <p>
@@ -65,7 +66,7 @@ export function ImprintPage() {
     <LegalPage
       title="Imprint"
       path="/imprint"
-      description="Who operates the Swarm Admin preview."
+      description="Who operates the Swarm dashboard."
     >
       <h2>Operator</h2>
       <p>
@@ -96,7 +97,7 @@ export function AccessibilityPage() {
     <LegalPage
       title="Accessibility"
       path="/accessibility"
-      description="The accessibility target and how to report a problem with the Swarm Admin preview."
+      description="The accessibility target and how to report a problem with the Swarm dashboard."
     >
       <h2>Target</h2>
       <p>

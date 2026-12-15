@@ -17,7 +17,7 @@ export function RequestRow({ request, session, selected, onSelect }: RequestRowP
       onClick={onSelect}
       aria-current={selected ? 'true' : undefined}
       className={cn(
-        'relative flex w-full items-start gap-3 rounded-control px-3 py-3 text-left transition-colors duration-[var(--duration-fast)]',
+        'relative flex w-full items-start gap-3 rounded-control px-3 py-3 text-left transition-colors duration-[var(--duration-fast)] active:bg-selected',
         selected ? 'bg-selected' : 'hover:bg-hover',
       )}
     >

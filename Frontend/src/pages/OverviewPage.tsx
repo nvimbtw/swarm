@@ -46,14 +46,14 @@ function Connections({
         />
       ) : (
         <div
-          className="max-h-80 overflow-auto rounded-sheet border border-line"
+          className="max-h-80 overflow-auto rounded-sheet border border-line bg-surface"
           role="region"
           aria-label={`${title} table`}
           tabIndex={0}
         >
           <table className="w-full whitespace-nowrap text-left text-sm">
             <caption className="sr-only">{title}; message counts are from the server.</caption>
-            <thead className="sticky top-0 bg-surface text-xs text-ink-muted">
+            <thead className="sticky top-0 z-10 bg-surface text-xs text-ink-muted">
               <tr>
                 <th scope="col" className="px-4 py-3 font-medium">Connection</th>
                 <th scope="col" className="px-4 py-3 font-medium">Connected</th>
@@ -124,7 +124,7 @@ export function OverviewPage() {
       />
 
       <div className="mb-6 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-xs text-ink-muted">
-        <p>Connection diagnostics · refreshes automatically every second</p>
+        <p>Connection diagnostics · polls every second while this tab is open</p>
         {updatedAt ? <p>Last updated <Timestamp value={updatedAt.toISOString()} /></p> : null}
       </div>
 
@@ -140,14 +140,14 @@ export function OverviewPage() {
         // grid-cols-1 is minmax(0, 1fr): nowrap tables scroll inside their region
         // instead of widening the page on narrow screens.
         <div className="grid grid-cols-1 gap-9">
-          <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-sheet border border-line bg-line sm:grid-cols-4">
             {[
               { label: 'Active connections', value: snapshot.activeConnectionCount },
               { label: 'Total connections', value: snapshot.totalConnections },
               { label: 'Messages sent', value: snapshot.messagesSent },
               { label: 'Messages received', value: snapshot.messagesReceived },
             ].map((stat) => (
-              <div key={stat.label} className="rounded-sheet border border-line bg-surface p-4">
+              <div key={stat.label} className="bg-surface p-4">
                 <dt className="eyebrow text-ink-muted">{stat.label}</dt>
                 <dd className="figure mt-2 text-3xl text-ink">{stat.value.toLocaleString()}</dd>
               </div>

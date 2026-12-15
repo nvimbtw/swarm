@@ -16,14 +16,14 @@ export function NowBand({ request, session, selected, onSelect }: NowBandProps) 
     <section aria-label="Now" className="mt-3">
       <div className="flex items-center gap-2">
         <Throbber />
-        <span className="eyebrow text-primary">Now</span>
+        <span className="text-xs font-medium text-primary">Now</span>
       </div>
       <button
         type="button"
         onClick={onSelect}
         aria-current={selected ? 'true' : undefined}
         className={cn(
-          'relative mt-1 flex w-full items-start gap-3 rounded-control py-2 pl-3 pr-2 text-left transition-colors duration-[var(--duration-fast)]',
+          'relative mt-1 flex w-full items-start gap-3 rounded-control py-2 pl-3 pr-2 text-left transition-colors duration-[var(--duration-fast)] active:bg-selected',
           selected ? 'bg-selected' : 'hover:bg-hover',
         )}
       >
