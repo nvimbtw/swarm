@@ -39,7 +39,7 @@ export function QueuePanel({
 
   return (
     <section aria-label="Queue and history" className="min-w-0">
-      <div className="flex items-baseline justify-between gap-4">
+      <div className="flex items-end justify-between gap-4 border-b border-line">
         <Tabs
           label="Queue views"
           idPrefix="queue"
@@ -50,7 +50,7 @@ export function QueuePanel({
             { id: 'history', label: 'History', count: history.length },
           ]}
         />
-        <span className="text-2xs text-ink-muted">
+        <span className="pb-3 text-2xs text-ink-muted">
           {paused ? 'Paused' : waiting > 0 ? `${waiting} need a reply` : 'No replies needed'}
         </span>
       </div>

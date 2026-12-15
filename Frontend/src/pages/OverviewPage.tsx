@@ -53,7 +53,7 @@ function Connections({
         >
           <table className="w-full whitespace-nowrap text-left text-sm">
             <caption className="sr-only">{title}; message counts are from the server.</caption>
-            <thead className="sticky top-0 z-10 bg-surface text-xs text-ink-muted">
+            <thead className="sticky top-0 z-10 bg-sunken text-xs text-ink-muted">
               <tr>
                 <th scope="col" className="px-4 py-3 font-medium">Connection</th>
                 <th scope="col" className="px-4 py-3 font-medium">Connected</th>

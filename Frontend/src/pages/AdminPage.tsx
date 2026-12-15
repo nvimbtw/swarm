@@ -62,7 +62,7 @@ export function AdminPage() {
         }
       />
 
-      <p className="mb-6 text-xs text-ink-muted">
+      <p className="mb-6 border-l-2 border-line-strong py-0.5 pl-3 text-xs leading-relaxed text-ink-muted">
         Sessions, queue, work, and the controls on this page are demo data and only change this
         preview. The connection count is live from the server; Overview lists each connection.
       </p>

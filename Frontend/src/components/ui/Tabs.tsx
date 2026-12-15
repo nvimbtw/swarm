@@ -26,7 +26,7 @@ export function Tabs({ label, tabs, value, onChange, idPrefix }: TabsProps) {
   }
 
   return (
-    <div role="tablist" aria-label={label} className="flex items-center gap-6 border-b border-line">
+    <div role="tablist" aria-label={label} className="flex items-center gap-6">
       {tabs.map((tab, index) => {
         const selected = tab.id === value
         return (
