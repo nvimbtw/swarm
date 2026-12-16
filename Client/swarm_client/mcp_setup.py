@@ -12,8 +12,9 @@ SERVER_NAME = "swarm"
 # T3 also passes its own MCP servers to Codex threads. Reusing "swarm" there collides with the
 # Codex config entry and T3's thread ID override is then dropped at random.
 T3_SERVER_NAME = "swarm-t3"
+AGENT_TOOLS = {"agent_list_sessions", "agent_send_request", "agent_get_result"}
 TOOLS = {"swarm_status", "swarm_disconnect", "discord_get_channel", "discord_read_messages", "discord_send_message",
-         "discord_react_to_message", "discord_list_emojis"} | WORKSPACE_TOOLS
+         "discord_react_to_message", "discord_list_emojis", "discord_ask_question"} | AGENT_TOOLS | WORKSPACE_TOOLS
 
 
 def server_command(home, harness="codex"):

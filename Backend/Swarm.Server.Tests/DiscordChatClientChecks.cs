@@ -24,6 +24,16 @@ static class DiscordChatClientChecks
         Assert(posted.RootElement.GetProperty("content").GetString() == "Reply @everyone",
             "Attribution must appear beneath the message instead of being prepended to its body");
         var footer = posted.RootElement.GetProperty("embeds")[0].GetProperty("footer").GetProperty("text").GetString()!;
+        await client.SendAgentRequestAsync(thread, agent, "Helper", "Run the tests @everyone", default);
+        using (var request = JsonDocument.Parse(handler.Posted!))
+        {
+            var embed = request.RootElement.GetProperty("embeds")[0];
+            Assert(embed.GetProperty("title").GetString() == "Backend agent → Helper" &&
+                embed.GetProperty("description").GetString() == "\u201cRun the tests @everyone\u201d" &&
+                (request.RootElement.GetProperty("flags").GetInt32() & (int)MessageFlags.SuppressNotifications) != 0 &&
+                request.RootElement.GetProperty("allowed_mentions").GetProperty("parse").GetArrayLength() == 0,
+                "An agent request is one silent embed: requester → target and the quoted prompt, without mentions");
+        }
         Assert(footer.Contains("Agent: Backend agent") && footer.Contains("Owner: @owner (42)") &&
             footer.Contains("Harness: codex") && footer.Contains("Project: swarm") && footer.Contains("Machine: Laptop (machine-1)") &&
             footer.Contains(agent.SessionId.ToString()) && footer.Contains("Thread: #work (456)"),

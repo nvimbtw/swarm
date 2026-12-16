@@ -12,6 +12,9 @@ using Swarm.Server.Issues;
 using Swarm.Server.Db.Repositories;
 using Swarm.Server.Diagnostics;
 using DiscordBot.Commands;
+using NetCord.Hosting.Services.ComponentInteractions;
+using NetCord.Services.ComponentInteractions;
+using Swarm.Server.Questions;
 
 namespace Swarm.Server.Extensions;
 
@@ -63,9 +66,38 @@ public static class SwarmServiceExtensions
         services.AddSingleton<PairingService>();
         services.AddSingleton<SessionRegistry>();
         services.AddSingleton<AgentRouter>();
+        services.AddSingleton<AgentDelegation>();
+        services.AddSingleton<ProjectAgentChannel>();
+        services.AddSingleton(AgentDelegationOptions.From(configuration));
         services.AddSingleton<WorkerDefaults>();
+        services.AddSingleton<AgentSpawner>();
         services.AddSingleton<IDiscordChat, DiscordChatClient>();
         services.AddSingleton<DiscordChatService>();
+        // Overlap warnings: in-memory activity snapshots, quiet #agents posts and session.overlaps notices.
+        services.AddSingleton<OverlapTracker>();
+        services.AddSingleton<OverlapPublisher>();
+        services.AddSingleton<IOverlapPublisher>(s => s.GetRequiredService<OverlapPublisher>());
+        services.AddHostedService(s => s.GetRequiredService<OverlapPublisher>());
+
+        // One delivery path for /agent and @swarm mentions.
+        services.AddSingleton<AgentPromptDelivery>();
+        // @swarm and /agent in a Jira issue's thread: issue context, request link and the embed's agent field.
+        services.AddSingleton<IPromptContextProvider, IssuePromptContext>();
+        services.AddSingleton<IMentionDiscord, DiscordMentionClient>();
+        services.AddSingleton<SwarmMentionService>();
+
+        // Ask-and-wait: questions posted by agents and answered from Discord.
+        services.AddSingleton<QuestionRepository>();
+        services.AddSingleton(QuestionOptions.From(configuration));
+        services.AddSingleton<IQuestionDiscord, QuestionDiscordClient>();
+        services.AddSingleton<QuestionService>();
+        services.AddHostedService<QuestionExpiryWorker>();
+        // Daily team digest in each project's #agents channel, and /digest on demand.
+        services.AddSingleton(Swarm.Server.Digest.DigestOptions.From(configuration));
+        services.AddSingleton<Swarm.Server.Digest.DigestRepository>();
+        services.AddSingleton<Swarm.Server.Digest.IDigestDiscord, Swarm.Server.Digest.DigestDiscordClient>();
+        services.AddSingleton<Swarm.Server.Digest.DigestService>();
+        services.AddHostedService<Swarm.Server.Digest.DigestWorker>();
 
         // Discord publisher.
         services.AddSingleton<AgentDiscordPublisher>();
@@ -78,14 +110,22 @@ public static class SwarmServiceExtensions
         services
             .AddDiscordGateway(options =>
             {
+                // GuildMessages delivers @swarm mentions. Discord includes the text of messages that mention the
+                // bot without the privileged MessageContent intent; that intent only adds other replied-to text.
+                options.Intents = (options.Intents ?? NetCord.Gateway.GatewayIntents.AllNonPrivileged)
+                    | NetCord.Gateway.GatewayIntents.GuildMessages;
                 if (configuration.GetValue<bool>("Discord:ReadMessageContent"))
-                    options.Intents = (options.Intents ?? NetCord.Gateway.GatewayIntents.AllNonPrivileged)
-                        | NetCord.Gateway.GatewayIntents.MessageContent;
+                    options.Intents |= NetCord.Gateway.GatewayIntents.MessageContent;
             })
+            .AddGatewayHandler<SwarmMentionGatewayHandler>()
+            .AddGatewayHandler<QuestionReplyGatewayHandler>()
             .AddApplicationCommands<
                 NetCord.ApplicationCommandInteraction,
                 NetCord.Services.ApplicationCommands.ApplicationCommandContext,
-                NetCord.Services.ApplicationCommands.AutocompleteInteractionContext>();
+                NetCord.Services.ApplicationCommands.AutocompleteInteractionContext>()
+            // Question buttons and the answer modal; their modules are added with the commands' assembly.
+            .AddComponentInteractions<NetCord.ButtonInteraction, ButtonInteractionContext>()
+            .AddComponentInteractions<NetCord.ModalInteraction, ModalInteractionContext>();
 
         // Omejitev zahtev za pairing.
         services.AddRateLimiter(options =>

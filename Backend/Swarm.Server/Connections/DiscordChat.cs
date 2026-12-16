@@ -66,6 +66,9 @@ public interface IDiscordChat
     Task<ChatSent> SendAsync(ChatChannel channel, string content, ulong? replyTo,
         AgentAttribution attribution, CancellationToken ct);
     Task<ChatReacted> ReactAsync(ChatChannel channel, ChatReactionTarget reaction, CancellationToken ct);
+    /// <summary>Posts the compact "requester → target" embed for an agent-to-agent request.</summary>
+    Task<ChatSent> SendAgentRequestAsync(ChatChannel channel, AgentAttribution requester, string targetName,
+        string prompt, CancellationToken ct);
     Task<ChatEmojiPage> ListEmojisAsync(ChatChannel channel, string? query, int limit, ulong? after, CancellationToken ct);
 }
 

@@ -4,21 +4,23 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import uuid
 
 import aiohttp
 
 from . import __version__
+from .activity import ActivityReporter
 from .backend import BackendError, BackendLink
 from .claude import Channel, ClaudeAdapter, identity_file
 from .codex import CodexAdapter
 from .codex_rpc import CodexRpc
-from .harness import HarnessAdapter, HarnessError
+from .harness import SPAWN_OPENER, HarnessAdapter, HarnessError, StartedConversationError
 from .mcp_setup import SERVER_NAME, T3_SERVER_NAME, TOOLS, registration_command
 from .t3 import T3Adapter
 from .protocol import MAX_SESSIONS
-from .storage import Storage, backend_origin, read_json, stable_session_id, write_json
+from .storage import Storage, backend_origin, project_settings, read_json, stable_session_id, write_json
 from .workspace_tools import WORKSPACE_OPERATIONS, WORKSPACE_FIELDS
 
 if os.name == "nt":
@@ -27,7 +29,17 @@ else:
     import fcntl
 
 MAX_LOCAL_REQUEST_BYTES = 128 * 1024
+# Agent-to-agent fields a tool call may set. The calling session always comes from the attachment.
+AGENT_FIELDS = {
+    "agent.list": set(),
+    "agent.send": {"targetSessionId", "prompt", "channelId", "parentRequestId", "notify"},
+    "agent.result": {"requestId"},
+}
+# Ask-and-wait question fields. The answer later arrives as a new requestKind "answer" submission.
+QUESTION_FIELDS = {"question", "options", "channelId", "replyToMessageId", "requestId"}
 T3_SUBAGENT_DEPTH = 4
+# Harnesses /spawn can start headless. Claude Code needs an interactive launch for Channels.
+SPAWN_HARNESSES = {"t3", "codex"}
 
 
 class Connector:
@@ -38,6 +50,7 @@ class Connector:
         self.adapters: dict[object, HarnessAdapter] = {}
         self.t3_parents = {}
         self.liveness_seconds = float(os.environ.get("SWARM_LIVENESS_SECONDS", "30"))
+        self.activity = ActivityReporter(self, float(os.environ.get("SWARM_ACTIVITY_SECONDS", "60")))
 
     async def post(self, origin, path, payload):
         async with self.http.post(origin + path, json=payload, allow_redirects=False) as response:
@@ -53,7 +66,7 @@ class Connector:
                                   "sessions": list(link.sessions.values())}
                                  for origin, link in self.links.items()]}
         if request.get("auto") and operation in {
-                "chat", "workspace", "mcp-status", "claude-poll", "claude-reply", "disconnect"}:
+                "chat", "workspace", "agent", "mcp-status", "claude-poll", "claude-reply", "disconnect"}:
             harness = request.get("harness", "codex")
             native_id = request.get("harness_session_id")
             if not native_id:
@@ -135,7 +148,7 @@ class Connector:
                 return {"status": "disconnected", "removed": session is not None}
         if operation == "sessions":
             return await link.request("session.list")
-        if operation in {"chat", "workspace", "mcp-status"}:
+        if operation in {"chat", "workspace", "agent", "mcp-status"}:
             return await self.session_tool(link, request)
         raise ValueError("Unknown operation")
 
@@ -289,7 +302,7 @@ class Connector:
             raise BackendError("session_not_registered")
         if request.get("operation") == "mcp-status":
             return {"status": "ok", "backend": link.origin, "connection": link.state,
-                    "session": session["registration"]}
+                    "session": session["registration"], "overlaps": session.get("overlaps", [])}
         kind = request["kind"]
         if kind in WORKSPACE_OPERATIONS:
             fields = WORKSPACE_FIELDS
@@ -299,14 +312,28 @@ class Connector:
             fields = {"channelId", "messageId", "emoji"}
         elif kind == "discord.emojis":
             fields = {"channelId", "query", "limit", "afterEmojiId"}
+        elif kind in AGENT_FIELDS:
+            fields = AGENT_FIELDS[kind]
+        elif kind == "question.ask":
+            fields = QUESTION_FIELDS
         else:
             raise BackendError("invalid_tool_operation")
         payload = {key: request[key] for key in fields if key in request}
         payload["sessionId"] = session["registration"]["sessionId"]
         try:
-            response = await link.request(kind, payload)
+            # A send waits for Discord and for the target connector's acknowledgment (12 s) on the backend.
+            # A question waits for Discord (owner access check, post) for up to 12 s on the backend.
+            timeout = {"agent.send": 30, "question.ask": 20}.get(kind)
+            response = await link.request(kind, payload, **({"timeout": timeout} if timeout else {}))
+            if kind in AGENT_FIELDS or kind == "question.ask":
+                # Agent results carry their own request "status"; keep it apart from the RPC status.
+                return {"status": "ok", "result": response["payload"]}
             return {"status": "ok", **response["payload"]}
         except (BackendError, TimeoutError, aiohttp.ClientError, OSError) as error:
+            if kind == "agent.send" and (not isinstance(error, BackendError) or str(error) == "connection_lost"):
+                raise BackendError("agent_delivery_unknown_check_results") from None
+            if kind == "question.ask" and (not isinstance(error, BackendError) or str(error) == "connection_lost"):
+                raise BackendError("question_delivery_unknown_check_discord") from None
             if kind == "discord.send" and (not isinstance(error, BackendError) or
                     str(error) in {"connection_lost", "chat_delivery_unknown_check_discord"}):
                 raise BackendError("chat_delivery_unknown_check_discord") from None
@@ -477,7 +504,142 @@ class Connector:
             raise BackendError(f"invalid_{harness}_thread_id") from None
         except HarnessError as error:
             raise BackendError(str(error)) from None
+        if harness == "t3":
+            self.remember_harness("t3", {"cli": request["t3_cli"], "home": request.get("t3_home")})
+        elif harness == "codex":
+            self.remember_harness("codex", {"socket": request.get("codex_socket")})
         return key
+
+    # /spawn runs inside the long-lived service, which has no conversation environment of its
+    # own. It reuses the T3 CLI and Codex daemon of the last successful attachment (kept across
+    # restarts in harnesses.json), then the service's own environment and the default locations.
+    def remember_harness(self, harness, values):
+        home = getattr(self.storage, "home", None)
+        if home is None:
+            return
+        known = self.known_harness(None)
+        if known.get(harness) != values:
+            try:
+                write_json(home / "harnesses.json", {**known, harness: values})
+            except OSError:
+                pass  # Only a hint for /spawn; never fail an attachment over it.
+
+    def known_harness(self, harness):
+        """The remembered values for `harness`, or every remembered harness when it is None."""
+        home = getattr(self.storage, "home", None)
+        try:
+            known = read_json(home / "harnesses.json", {}) if home is not None else {}
+        except (ValueError, OSError):
+            known = {}
+        known = known if isinstance(known, dict) else {}
+        if harness is None:
+            return known
+        value = known.get(harness)
+        return value if isinstance(value, dict) else {}
+
+    def t3_location(self):
+        known = self.known_harness("t3")
+        if isinstance(known.get("cli"), str) and Path(known["cli"]).is_file():
+            return known["cli"], known.get("home") if isinstance(known.get("home"), str) else None
+        installed = Path.home() / ".t3/bin/t3"
+        cli = os.environ.get("T3CODE_CLI_PATH") or shutil.which("t3") or (str(installed) if installed.is_file() else None)
+        if not cli:
+            raise HarnessError("t3_cli_unknown_connect_a_t3_session_first")
+        return cli, os.environ.get("T3CODE_HOME")
+
+    def codex_adapter(self):
+        socket = self.known_harness("codex").get("socket")
+        socket = socket if isinstance(socket, str) else None
+        if socket not in self.adapters:
+            self.adapters[socket] = CodexAdapter(CodexRpc(socket))
+        return socket, self.adapters[socket]
+
+    def t3_adapter(self):
+        cli, home = self.t3_location()
+        key = ("t3", cli, home)
+        if key not in self.adapters:
+            self.adapters[key] = T3Adapter(cli, home)
+        return cli, home, self.adapters[key]
+
+    async def spawn_options(self, payload):
+        """Model choices for /spawn's autocomplete. T3 has no model catalog CLI: free text."""
+        harness = payload.get("harness")
+        if harness not in SPAWN_HARNESSES:
+            raise HarnessError("harness_spawn_unsupported")
+        if harness == "t3":
+            return {"models": []}
+        _, adapter = self.codex_adapter()
+        await adapter.rpc.connect()
+        return {"models": await adapter.catalog()}
+
+    async def spawn(self, link, payload):
+        """Start a new conversation for /spawn and connect it exactly as `swarm connect` would.
+
+        The backend already restricts /spawn to this installation's paired owner; BackendLink
+        checks the sender again before calling this."""
+        harness = payload.get("harness")
+        if harness == "claude":
+            raise HarnessError("claude_spawn_unsupported_start_claude_code_locally")
+        if harness not in SPAWN_HARNESSES:
+            raise HarnessError("harness_spawn_unsupported")
+        mode = payload.get("mode") or "solo"
+        if mode not in {"solo", "swarm"}:
+            raise HarnessError("invalid_request")
+        raw = payload.get("path")
+        if not isinstance(raw, str) or not raw or len(raw) > 1024 or any(ord(c) < 32 for c in raw):
+            raise HarnessError("spawn_path_invalid")
+        path = Path(raw)
+        if not path.is_absolute():
+            raise HarnessError("spawn_path_must_be_absolute")
+        if not path.exists():
+            raise HarnessError("spawn_path_not_found")
+        if not path.is_dir():
+            raise HarnessError("spawn_path_not_a_directory")
+        workspace = path.resolve()
+        try:
+            saved = project_settings(workspace)
+        except (ValueError, OSError):
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}
+        prefix = saved.get("session_name_prefix") if isinstance(saved.get("session_name_prefix"), str) else workspace.name
+        name = payload.get("name") or f"{prefix or 'agent'}-{harness}"
+        project = payload.get("project") or saved.get("project_id") or workspace.name or "default"
+        model, effort = payload.get("model") or None, payload.get("reasoning") or None
+        for value, limit in ((name, 80), (project, 100), (model, 100), (effort, 40)):
+            if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > limit
+                                      or not value.isprintable()):
+                raise HarnessError("invalid_request")
+        request = {"workspace": str(workspace), "project": project, "name": name, "harness": harness,
+                   "mode": mode, "control": True, "name_explicit": True, "mode_explicit": True}
+        if harness == "t3":
+            cli, home, adapter = self.t3_adapter()
+            native = await adapter.start(str(workspace), name, model, effort, SPAWN_OPENER)
+            request.update(t3_cli=cli, t3_home=home)
+        else:
+            socket, adapter = self.codex_adapter()
+            native = await adapter.start(str(workspace), name, model, effort)
+            request["codex_socket"] = socket
+        request["harness_session_id"] = native
+        try:
+            async with asyncio.timeout(20):
+                result = await self.connect_session(link, request)
+        except TimeoutError:
+            raise StartedConversationError("spawn_connect_timed_out") from None
+        except (BackendError, HarnessError) as error:
+            raise StartedConversationError(str(error)) from None
+        session = result["session"]
+        registration = session["registration"]
+        if session["state"] != "registered" or not registration.get("control"):
+            raise StartedConversationError("spawn_registration_failed")
+        await self.setup_mcp(link, session)
+        mcp = session.get("mcp", {})
+        return {"status": "spawned", "sessionId": registration["sessionId"], "name": registration["name"],
+                "harness": harness, "projectId": registration["projectId"], "mode": registration["mode"],
+                "model": registration.get("model"),
+                "mcp": {"ready": bool(mcp.get("ready")), "state": str(mcp.get("state", "unavailable"))[:40],
+                        **({"error": str(mcp["error"])[:200]} if mcp.get("error") else {}),
+                        **({"server": mcp.get("server") or mcp.get("server_name")}
+                           if mcp.get("server") or mcp.get("server_name") else {})}}
 
     @staticmethod
     async def register_when_connected(link, session):
@@ -565,7 +727,8 @@ async def serve(home):
             address = f"127.0.0.1:{port}" if os.name == "nt" else str(storage.socket)
             print(json.dumps({"status": "listening", "socket": address}), flush=True)
             monitors = [asyncio.create_task(connector.monitor_claude_channels()),
-                        asyncio.create_task(connector.monitor_liveness())]
+                        asyncio.create_task(connector.monitor_liveness()),
+                        asyncio.create_task(connector.activity.run())]
             try:
                 async with server:
                     await stopped.wait()

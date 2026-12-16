@@ -20,6 +20,7 @@ from swarm_client.harness import IDENTITY_ENV
 from swarm_client.storage import backend_origin, stable_session_id
 from swarm_client.backend import BackendError, BackendLink
 from swarm_client.service import Connector
+from swarm_client.mcp_setup import AGENT_TOOLS
 from swarm_client.workspace_tools import WORKSPACE_TOOLS
 from fixtures.codex_daemon import CodexDaemon
 
@@ -287,7 +288,9 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.origin = (await asyncio.wait_for(self.backend.stdout.readline(), 15)).decode().strip()
         self.assertTrue(self.origin.startswith("http://127.0.0.1:"), self.origin)
         self.daemon = await CodexDaemon(Path(self.temp.name)).start()
-        self.environment = {key: value for key, value in os.environ.items() if key not in IDENTITY_ENV.values()}
+        # T3CODE_CLI_PATH/T3CODE_HOME would let /spawn reach a real T3 installation: tests use the fixture CLI.
+        self.environment = {key: value for key, value in os.environ.items()
+                            if key not in IDENTITY_ENV.values() and not key.startswith("T3CODE_")}
         await self.start_service()
         self.http = aiohttp.ClientSession()
 
@@ -459,6 +462,196 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled[-1]["update"]["status"], "failed")
         self.assertEqual(cancelled[-1]["update"]["error"], "request_cancelled")
 
+    async def wait_for_events(self, predicate):
+        for _ in range(200):
+            async with self.http.get(self.origin + "/test/agent-events") as response:
+                events = [x["update"] for x in await response.json()]
+            if found := [x for x in events if predicate(x)]:
+                return found
+            await asyncio.sleep(0.05)
+        self.fail(f"No matching agent event: {events}")
+
+    async def test_agents_send_requests_to_swarm_agents_and_collect_results(self):
+        await self.pair()
+        sessions = {}
+        for name, mode in [("lead", "swarm"), ("helper", "swarm"), ("private", "solo")]:
+            connected = await self.call("connect", name=name, project="swarm", harness="codex", mode=mode,
+                workspace=self.temp.name, harness_session_id=str(uuid.uuid4()), control=True)
+            self.assertNotEqual(connected["status"], "error", connected)
+            sessions[name] = connected["session"]["registration"]["sessionId"]
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+
+        async def agent(caller, kind, **fields):
+            reply = await self.call("agent", session_id=sessions[caller], kind=kind, **fields)
+            return reply["result"] if reply["status"] == "ok" else reply
+
+        listed = await agent("lead", "agent.list")
+        self.assertEqual([x["name"] for x in listed["sessions"]], ["helper"], listed)
+        self.assertEqual((await agent("private", "agent.list"))["error"], "agent_requests_need_swarm_mode")
+        for target, error in [("private", "target_session_not_in_swarm_mode"), ("lead", "cannot_send_to_own_session")]:
+            refused = await agent("lead", "agent.send", targetSessionId=sessions[target], prompt="hi")
+            self.assertEqual(refused["error"], error)
+        # Tool arguments cannot pick the calling session.
+        spoofed = await agent("private", "agent.send", targetSessionId=sessions["helper"], prompt="hi",
+                              sessionId=sessions["lead"])
+        self.assertEqual(spoofed["error"], "agent_requests_need_swarm_mode")
+
+        sent = await agent("lead", "agent.send", targetSessionId=sessions["helper"], prompt="Delegated hello 🌍",
+                           channelId="123", notify=True)
+        self.assertEqual(sent["status"], "queued", sent)
+        self.assertEqual((sent["target"]["name"], sent["channelId"], sent["receiptMessageId"]), ("helper", "123", "900"))
+        async with self.http.get(self.origin + "/test/chat-sent") as response:
+            receipt = (await response.json())[-1]
+        self.assertEqual(receipt["content"], "lead → helper: Delegated hello 🌍")
+        self.assertEqual(receipt["attribution"]["sessionId"], sessions["lead"])
+
+        done = (await self.wait_for_events(lambda x: x["requestId"] == sent["requestId"] and x["status"] != "started"))[0]
+        self.assertEqual(done["status"], "completed")
+        self.assertIn("[Swarm agent request " + sent["requestId"], done["output"])
+        self.assertIn('from agent "lead"', done["output"])
+        self.assertIn("Delegated hello 🌍", done["output"])
+        result = await agent("lead", "agent.result", requestId=sent["requestId"])
+        self.assertTrue(result["done"], result)
+        self.assertEqual((result["status"], result["target"]["name"]), ("completed", "helper"))
+        self.assertIn("Delegated hello 🌍", result["output"])
+        self.assertEqual((await agent("helper", "agent.result", requestId=sent["requestId"]))["error"],
+                         "agent_request_not_found")
+        recent = await agent("lead", "agent.result")
+        self.assertEqual([x["requestId"] for x in recent["requests"]], [sent["requestId"]])
+        # notify_on_completion prompts the requester with the answer, which it then completes as usual.
+        woken = (await self.wait_for_events(lambda x: x["sessionId"] == sessions["lead"] and x["status"] == "completed"))[0]
+        self.assertIn("[Swarm agent result", woken["output"])
+        self.assertIn("finished with status: completed", woken["output"])
+
+        # A chain may not loop back to an agent that is already part of it.
+        busy = Path(self.temp.name) / "busy"
+        busy.touch()
+        status, root = await self.submit_harness_prompt(sessions["lead"], "Plan the release")
+        self.assertEqual((status, root["status"]), (200, "queued"), root)
+        child = await agent("lead", "agent.send", targetSessionId=sessions["helper"], prompt="Write the notes",
+                            parentRequestId=root["requestId"])
+        self.assertEqual((child["status"], child["parentRequestId"]), ("queued", root["requestId"]), child)
+        # The parent's channel is the default destination.
+        self.assertEqual(child["channelId"], "123")
+        loop = await agent("helper", "agent.send", targetSessionId=sessions["lead"], prompt="Ask back")
+        self.assertEqual(loop["error"], "agent_request_cycle")
+        stale = await agent("lead", "agent.send", targetSessionId=sessions["helper"], prompt="x",
+                            parentRequestId=str(uuid.uuid4()))
+        self.assertEqual(stale["error"], "parent_request_not_active")
+        busy.unlink()
+        await self.wait_for_events(lambda x: x["requestId"] == child["requestId"] and x["status"] == "completed")
+
+    async def test_agents_cannot_carry_a_request_to_a_session_its_sender_may_not_prompt(self):
+        await self.pair()
+        sessions = {}
+        for name, project in [("bridge", "other"), ("helper", "swarm")]:
+            connected = await self.call("connect", name=name, project=project, harness="codex", mode="swarm",
+                workspace=self.temp.name, harness_session_id=str(uuid.uuid4()), control=True)
+            sessions[name] = connected["session"]["registration"]["sessionId"]
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+
+        async def send():
+            reply = await self.call("agent", session_id=sessions["bridge"], kind="agent.send",
+                                    targetSessionId=sessions["helper"], prompt="Run the deploy")
+            return reply["result"] if reply["status"] == "ok" else reply
+
+        busy = Path(self.temp.name) / "busy"
+        busy.touch()
+        # "outsider" belongs to the "other" project only, so it may prompt bridge but not helper.
+        status, queued = await self.submit_harness_prompt(sessions["bridge"], "Ask helper to deploy", sender="outsider")
+        self.assertEqual((status, queued["status"]), (200, "queued"), queued)
+        self.assertEqual((await send())["error"], "requesting_person_not_allowed_on_target")
+        listed = await self.call("agent", session_id=sessions["bridge"], kind="agent.list")
+        self.assertEqual(listed["result"]["sessions"], [])
+        busy.unlink()
+        await self.wait_for_events(lambda x: x["requestId"] == queued["requestId"] and x["status"] == "completed")
+        # Once the outsider's request is finished, the owner's own authority applies again.
+        self.assertEqual((await send())["status"], "queued")
+
+    async def test_agent_tools_over_stdio_mcp(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        await self.pair()
+        ids = {}
+        for name in ("caller", "worker"):
+            native = str(uuid.uuid4())
+            connected = await self.call("connect", name=name, project="swarm", harness="codex", mode="swarm",
+                workspace=self.temp.name, harness_session_id=native, control=True)
+            ids[name] = (native, connected["session"]["registration"]["sessionId"])
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-m", "swarm_client.cli", "--home", str(self.home), "mcp", "--backend", self.origin,
+            "--workspace", self.temp.name, "--harness-session-id", ids["caller"][0]], env=self.environment)
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                tools = {tool.name for tool in (await client.list_tools()).tools}
+                self.assertTrue({"agent_list_sessions", "agent_send_request", "agent_get_result"} <= tools)
+                listed = json.loads((await client.call_tool("agent_list_sessions")).content[0].text)
+                self.assertEqual([x["sessionId"] for x in listed["sessions"]], [ids["worker"][1]])
+                sent = await client.call_tool("agent_send_request", {
+                    "session_id": ids["worker"][1], "prompt": "Summarise the diff", "wait_seconds": 20})
+                self.assertFalse(sent.isError, sent.content)
+                sent = json.loads(sent.content[0].text)
+                self.assertTrue(sent["result"]["done"], sent)
+                self.assertIn("Summarise the diff", sent["result"]["output"])
+                # Prompted locally: nothing is posted to Discord.
+                self.assertIsNone(sent["channelId"])
+                again = json.loads((await client.call_tool("agent_get_result",
+                                                           {"request_id": sent["requestId"]})).content[0].text)
+                self.assertEqual(again["status"], "completed")
+
+    async def test_ask_question_over_stdio_mcp_and_resume_on_the_answer(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        await self.pair()
+        native = str(uuid.uuid4())
+        connected = await self.call("connect", name="asker", project="swarm", harness="codex", mode="swarm",
+            workspace=self.temp.name, harness_session_id=native, control=True)
+        session_id = connected["session"]["registration"]["sessionId"]
+        await self.eventually(lambda s: all(x["state"] == "registered" for x in s["backends"][0]["sessions"]))
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-m", "swarm_client.cli", "--home", str(self.home), "mcp", "--backend", self.origin,
+            "--workspace", self.temp.name, "--harness-session-id", native], env=self.environment)
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                self.assertIn("discord_ask_question", tools)
+                self.assertIn("new prompt", tools["discord_ask_question"].description.lower())
+                # Prompted locally: the question goes to the project's #agents channel, which the fake
+                # chat service doesn't let the owner post in, so nothing is posted.
+                local = await client.call_tool("discord_ask_question", {"question": "Anyone?"})
+                self.assertTrue(local.isError)
+                self.assertIn("discord_access_denied", local.content[0].text)
+                too_many = await client.call_tool("discord_ask_question", {
+                    "question": "Pick", "options": ["1", "2", "3", "4", "5", "6"], "channel_id": "123"})
+                self.assertTrue(too_many.isError)
+                asked = await client.call_tool("discord_ask_question", {
+                    "question": "OAuth or passwords?", "options": ["OAuth", "Passwords"], "channel_id": "123"})
+                self.assertFalse(asked.isError, asked.content)
+                asked = json.loads(asked.content[0].text)
+        self.assertEqual((asked["status"], asked["channelId"]), ("open", "123"), asked)
+        async with self.http.get(self.origin + "/test/questions") as response:
+            posted = (await response.json())[-1]
+        self.assertEqual((posted["questionId"], posted["sessionId"], posted["options"]),
+                         (asked["questionId"], session_id, ["OAuth", "Passwords"]))
+
+        # A project member answers; the agent is prompted with the answer and its result is published.
+        async with self.http.post(f"{self.origin}/test/question/{asked['questionId']}/answer/other-user",
+                                  data="Use OAuth") as response:
+            answered = await response.json()
+        self.assertTrue(answered["accepted"], answered)
+        done = (await self.wait_for_events(lambda x: x["sessionId"] == session_id and x["status"] == "completed"))[0]
+        self.assertIn(f"to your question {asked['questionId']}; answered by Discord user other-user", done["output"])
+        self.assertIn(f"[Swarm answer to question {asked['questionId']} from other-user] Use OAuth", done["output"])
+        self.assertIn("> OAuth or passwords?", done["output"])
+        async with self.http.post(f"{self.origin}/test/question/{asked['questionId']}/answer/discord-test-owner",
+                                  data="Passwords") as response:
+            self.assertIn("already answered", (await response.json())["message"])
+
     async def test_cli_defaults_to_verified_control_and_reports_readiness(self):
         await self.pair()
         thread_id = str(uuid.uuid4())
@@ -573,6 +766,119 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("sessions"))["payload"], [])
         status, gone = await self.submit_harness_prompt(session_id, "after settle")
         self.assertEqual((status, gone["error"]), (400, "session_unavailable_or_not_allowed"))
+
+    async def spawn(self, sender="discord-test-owner", **request):
+        default_channel = request.pop("default_channel", None)
+        machine = request.pop("machine", None)
+        async with self.http.post(self.origin + "/test/spawn/" + sender, json={
+            "request": request, "machine": machine, "defaultChannelId": default_channel}) as response:
+            return response.status, await response.json()
+
+    async def test_spawn_starts_registers_and_defaults_new_t3_and_codex_conversations(self):
+        await self.pair()
+        root = Path(self.temp.name)
+        executable = root / "t3"
+        executable.write_text(f"#!{sys.executable}\n" + (Path(__file__).parent / "fixtures/t3_cli.py").read_text())
+        executable.chmod(0o700)
+        state = root / "t3_state.json"
+        existing = "thread:existing:" + str(uuid.uuid4())
+        state.write_text(json.dumps({"id": existing, "workspace": str(root)}))
+        # Nothing tells the service where T3's CLI is (the tests drop T3CODE_*) until a T3 thread connects.
+        connected = await self.call("connect", name="existing-t3", project="swarm", harness="t3", control=True,
+            mode="solo", workspace=str(root), harness_session_id=existing, t3_cli=str(executable))
+        self.assertEqual(connected["status"], "registered", connected)
+        self.assertEqual(json.loads((self.home / "harnesses.json").read_text())["t3"]["cli"], str(executable))
+
+        project = root / "proj"
+        project.mkdir()
+        status, spawned = await self.spawn(harness="t3", path=str(project), mode="solo", default_channel=777)
+        self.assertEqual(status, 200, spawned)
+        machine = json.loads((self.home / "config.json").read_text())["machine_name"]
+        self.assertEqual((spawned["name"], spawned["harness"], spawned["machine"], spawned["projectId"]),
+                         ("proj-t3", "t3", machine, "proj"))
+        self.assertFalse(spawned["mcpReady"])
+        self.assertEqual(spawned["mcpState"], "verify_in_thread")
+        started = [json.loads(line) for line in state.with_suffix(".started").read_text().splitlines()]
+        self.assertEqual(started[0]["workspace"], str(project))
+        self.assertEqual(started[0]["args"], ["--json", "--title", "proj-t3"])
+        self.assertIn("swarm_status", started[0]["message"])  # T3 needs a first message: the neutral opener.
+        thread = next(iter(json.loads(state.read_text())["spawned"]))
+        local = await self.call("status")
+        attachment = next(x for x in local["backends"][0]["sessions"]
+                          if x["registration"]["sessionId"] == spawned["sessionId"])
+        self.assertEqual(attachment["harness_session_id"], thread)
+        self.assertEqual(spawned["sessionId"], stable_session_id(
+            json.loads((self.home / "config.json").read_text())["machine_id"], "discord-test-owner",
+            self.origin, "t3", thread))
+        async with self.http.get(self.origin + "/test/worker/discord-test-owner/777") as response:
+            self.assertEqual(await response.json(), spawned["sessionId"])
+        # The first prompt takes the /agent path to the new thread and its result comes back.
+        _, queued = await self.submit_harness_prompt(spawned["sessionId"], "first spawned prompt")
+        self.assertEqual(queued["status"], "queued", queued)
+        event = await self.terminal_event(queued["requestId"])
+        self.assertEqual(event["status"], "completed", event)
+        self.assertIn("T3 final answer", event["output"])
+        # The spawned thread verifies MCP once its stdio server reaches the connector.
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        params = StdioServerParameters(**attachment["mcp"]["server_config"],
+                                       env={**self.environment, "T3CODE_THREAD_ID": thread})
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                result = await client.call_tool("swarm_status")
+                self.assertEqual(json.loads(result.content[0].text)["session"]["sessionId"], spawned["sessionId"])
+
+        # Model and effort go to T3 with the provider the model implies.
+        status, opus = await self.spawn(harness="t3", path=str(project), mode="swarm", name="Opus agent",
+                                        model="claude-opus-5-5", reasoning="high")
+        self.assertEqual(status, 200, opus)
+        self.assertEqual((opus["name"], opus["mode"], opus["model"]), ("Opus agent", "swarm", "claude-opus-5-5"))
+        args = json.loads(state.with_suffix(".started").read_text().splitlines()[-1])["args"]
+        self.assertEqual(args, ["--json", "--title", "Opus agent", "--provider", "claudeAgent",
+                                "--model", "claude-opus-5-5", "--option", "effort=high"])
+
+        # Owner only: other members have no machine to spawn on, and cannot name this one.
+        machine_id = json.loads((self.home / "config.json").read_text())["machine_id"]
+        for sender in ("other-user", "outsider"):
+            status, refused = await self.spawn(sender, harness="t3", path=str(project), mode="swarm", machine=machine_id)
+            self.assertEqual((status, refused["error"]), (400, "machine_not_found"))
+        # Path validation happens on the machine; T3's own refusal keeps its message.
+        (root / "file.txt").write_text("x")
+        outside = root / "outside"
+        outside.mkdir()
+        for path, error in ((str(root / "missing"), "spawn_path_not_found"),
+                            (str(root / "file.txt"), "spawn_path_not_a_directory"),
+                            ("relative/proj", "spawn_path_must_be_absolute")):
+            status, refused = await self.spawn(harness="t3", path=path)
+            self.assertEqual((status, refused["error"], refused["started"]), (400, error, False))
+        status, refused = await self.spawn(harness="t3", path=str(outside))
+        self.assertEqual(status, 400)
+        self.assertTrue(refused["error"].startswith("t3_path_not_in_a_t3_project: No T3 Code project matches"), refused)
+        self.assertEqual(len(json.loads(state.read_text())["spawned"]), 2)
+
+        # Codex: a new daemon thread with the chosen model and effort, MCP verified like connect.
+        async with self.http.get(self.origin + "/test/spawn-models/discord-test-owner/codex") as response:
+            self.assertEqual(await response.json(), ["test-model"])
+        status, refused = await self.spawn(harness="codex", path=str(project), model="not-a-model")
+        self.assertEqual((status, refused["error"]), (400, "unsupported_model_or_reasoning"))
+        status, codex = await self.spawn(harness="codex", path=str(project), model="test-model", reasoning="high")
+        self.assertEqual(status, 200, codex)
+        self.assertEqual((codex["name"], codex["harness"], codex["model"]), ("proj-codex", "codex", "test-model"))
+        self.assertTrue(codex["mcpReady"], codex)
+        calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+        starts = [c for c in calls if c["method"] == "thread/start"]
+        self.assertEqual([c["params"] for c in starts], [{"cwd": str(project), "model": "test-model"}])
+        self.assertIn({"threadId": next(c["params"]["threadId"] for c in calls if c["method"] == "thread/name/set"),
+                       "effort": "high"}, [c["params"] for c in calls if c["method"] == "thread/settings/update"])
+        self.assertIn("proj-codex", [c["params"]["name"] for c in calls if c["method"] == "thread/name/set"])
+        _, queued = await self.submit_harness_prompt(codex["sessionId"], "codex first prompt")
+        event = await self.terminal_event(queued["requestId"])
+        self.assertEqual(event["status"], "completed", event)
+        self.assertIn("codex first prompt", event["output"])
+        remote = await self.call("sessions")
+        self.assertEqual(len(remote["payload"]), 4)
+        self.assertNotIn(str(project), json.dumps(remote))  # Paths stay on the machine.
 
     async def test_connector_restart_keeps_the_conversation_session_id(self):
         await self.pair()
@@ -912,8 +1218,8 @@ class ConnectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
                 react = "discord_react_to_message"
                 self.assertEqual(set(tools), {"swarm_status", "swarm_disconnect", "discord_get_channel",
-                    "discord_read_messages", "discord_send_message", "discord_list_emojis", react}
-                    | WORKSPACE_TOOLS)
+                    "discord_read_messages", "discord_send_message", "discord_list_emojis", "discord_ask_question", react}
+                    | AGENT_TOOLS | WORKSPACE_TOOLS)
                 self.assertTrue(tools[react].annotations.idempotentHint)
                 self.assertTrue(tools["swarm_disconnect"].annotations.destructiveHint)
                 self.assertFalse(tools["swarm_disconnect"].annotations.readOnlyHint)

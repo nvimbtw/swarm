@@ -65,6 +65,19 @@ sealed class FakeIssueDiscord : IIssueThreadDiscord
         }
     }
 
+    public Task<ulong> CreateTextChannelAsync(ulong guildId, ulong categoryId, string name, CancellationToken ct)
+    {
+        Call("create-text");
+        lock (gate)
+        {
+            if (!Channels.TryGetValue(categoryId, out var category) || category.Kind != IssueChannelKind.Category)
+                throw new HttpRequestException("Unknown category (fake).");
+            ulong id = nextId++;
+            Channels[id] = new(id, guildId, IssueChannelKind.Text, name, categoryId);
+            return Task.FromResult(id);
+        }
+    }
+
     public Task<IReadOnlyList<ForumTag>> GetForumTagsAsync(ulong forumId, CancellationToken ct)
     {
         Call("get-tags");

@@ -101,7 +101,7 @@ static class SwarmAccessChecks
         Check(await Access("owner", swarm) == SessionAccessResult.Allowed, "Owner who left can still prompt their session");
         await Execute(database, "UPDATE Member SET LeftAt=NULL WHERE UserID=(SELECT ID FROM \"User\" WHERE DiscordUserID='owner');");
 
-        // /work resolves a stored default through the same check: a default is no grant.
+        // @swarm resolves a stored default through the same check: a default is no grant.
         var defaults = new WorkerDefaults(new WorkerDefaultRepository(database), registry);
         const ulong channel = 42;
         foreach (var user in new[] { "member", "outsider", "former" })
@@ -109,16 +109,16 @@ static class SwarmAccessChecks
         await defaults.SetAsync("member", channel, WorkerScope.Everywhere, solo.SessionId);
         var memberWork = await defaults.ResolveAsync("member", channel);
         Check(memberWork.Status == WorkerResolutionStatus.Ready && memberWork.Session?.SessionId == swarm.SessionId,
-            "/work: member's Swarm default is ready");
+            "@swarm: member's Swarm default is ready");
         var outsiderWork = await defaults.ResolveAsync("outsider", channel);
         Check(outsiderWork is { Status: WorkerResolutionStatus.NotAllowed, Session: null } &&
             outsiderWork.Explanation.Contains("Swarm mode for project **Alpha Project**"),
-            "/work: non-member's Swarm default is refused with the project explanation");
+            "@swarm: non-member's Swarm default is refused with the project explanation");
         Check((await defaults.ResolveAsync("former", channel)).Status == WorkerResolutionStatus.NotAllowed,
-            "/work: inactive member's Swarm default is refused");
+            "@swarm: inactive member's Swarm default is refused");
         await defaults.ClearAsync("member", channel, WorkerScope.Here);
         Check((await defaults.ResolveAsync("member", 7)).Status == WorkerResolutionStatus.NotAllowed,
-            "/work: member's Solo default (someone else's session) is refused");
+            "@swarm: member's Solo default (someone else's session) is refused");
         Check(await defaults.DescribeAsync("outsider", (await defaults.GetAsync("outsider", channel)).Here!) ==
             "connected, but not available to you", "/setup-worker show: non-member sees the default as unavailable");
 

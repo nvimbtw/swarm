@@ -110,7 +110,7 @@ static class WorkerDefaultChecks
         await defaults.SetAsync("owner", channel, WorkerScope.Here, t3.SessionId);
         await Execute(database, $"DELETE FROM WorkRequest WHERE TargetSessionID='{t3.SessionId}'; DELETE FROM Session WHERE ID='{t3.SessionId}'");
         Check((long)(await Scalar(database, "SELECT COUNT(*) FROM WorkerDefault"))! == 0, "ON DELETE CASCADE removes defaults");
-        Console.WriteLine("Worker default (/setup-worker, /work) checks passed.");
+        Console.WriteLine("Worker default (/setup-worker, @swarm) checks passed.");
     }
 
     static async Task<object?> Scalar(DatabaseService database, string sql)
