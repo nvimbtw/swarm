@@ -29,6 +29,7 @@ public static class WorkspaceSchema
         await AddColumn("Project", "JiraProjectKey", "TEXT");
         // The Discord channel or thread a request was sent from, so the daily digest can link to it.
         await AddColumn("WorkRequest", "DiscordChannelID", "TEXT");
+        await AddColumn("DocumentRevision", "PublishClaimedAt", "TEXT");
         transaction.Commit();
 
         async Task AddColumn(string table, string column, string definition)

@@ -37,6 +37,7 @@ public static class SwarmServiceExtensions
         services.AddSingleton<ProjectProvisioning>();
         services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
         services.AddSingleton<IWorkspaceDiscordPublisher, WorkspaceDiscordPublisher>();
+        services.AddHostedService<DocumentPublishRetryWorker>();
 
         // Jira Cloud tracker (initiatives = Epics, work items = issues). Unset JIRA_* only disables those tools.
         services.AddSingleton(JiraOptions.From(configuration));

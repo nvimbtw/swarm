@@ -1,4 +1,4 @@
-
+using Microsoft.Data.Sqlite;
 using NetCord;
 using NetCord.Rest;
 using NetCord.Services.ApplicationCommands;
@@ -8,19 +8,20 @@ using Swarm.Server.Issues;
 
 namespace DiscordBot.Commands;
 
-public sealed class SetupProject(DatabaseService database) : ApplicationCommandModule<ApplicationCommandContext>
+public sealed class SetupProject(DatabaseService database, ILogger<SetupProject> logger)
+    : ApplicationCommandModule<ApplicationCommandContext>
 {
     public const string UpsertProjectSql = """
         INSERT INTO Project (ServerID, Key, Name, DiscordCategoryID, RepositoryURL, JiraProjectKey)
-        SELECT ID, $key, $name, $category, $repository, $jira FROM Server WHERE DiscordGuildID=$guild
+        VALUES ($server, $key, $name, $category, $repository, $jira)
         ON CONFLICT(Key) DO UPDATE SET
             Name=excluded.Name,
-            DiscordCategoryID=excluded.DiscordCategoryID,
+            DiscordCategoryID=COALESCE(excluded.DiscordCategoryID, Project.DiscordCategoryID),
             RepositoryURL=COALESCE(excluded.RepositoryURL, Project.RepositoryURL),
-            JiraProjectKey=COALESCE(excluded.JiraProjectKey, Project.JiraProjectKey);
+            JiraProjectKey=COALESCE(excluded.JiraProjectKey, Project.JiraProjectKey)
+        WHERE Project.ServerID=excluded.ServerID;
         """;
 
-    // Seznam kanalov. Every Jira issue is one post in the #jira forum (see IssueThreadService).
     public static readonly (string Name, string Type, ChannelType DiscordType)[] Channels =
     {
         ("initiatives", "initiatives", ChannelType.TextGuildChannel),
@@ -40,13 +41,22 @@ public sealed class SetupProject(DatabaseService database) : ApplicationCommandM
         {
             await RespondAsync(InteractionCallback.Message(new InteractionMessageProperties
             {
-                Content = "This command can only be used inside a Discord server!",
+                Content = "This command can only be used inside a Discord server.",
                 Flags = MessageFlags.Ephemeral
             }));
             return;
         }
 
-        await RespondAsync(InteractionCallback.DeferredMessage());
+        await RespondAsync(InteractionCallback.DeferredMessage(MessageFlags.Ephemeral));
+
+        ulong guildId = Context.Guild.Id;
+        if (!await ProjectCommandAuthorization.IsAuthorizedAsync(Context.Client.Rest, guildId,
+            Context.Guild.OwnerId, Context.User.Id, default))
+        {
+            await ModifyResponseAsync(message =>
+                message.Content = "You need Manage Channels permission or the Owner/Admin role to set up a project.");
+            return;
+        }
 
         string? jiraProjectKey = ProjectProvisioning.NormalizeJiraProjectKey(JiraProject);
         if (JiraProject is not null && jiraProjectKey is null)
@@ -56,60 +66,263 @@ public sealed class SetupProject(DatabaseService database) : ApplicationCommandM
             return;
         }
 
-        ulong guildId = Context.Guild.Id;
         string key = string.IsNullOrWhiteSpace(ProjectKey)
             ? ProjectName.Trim().ToLowerInvariant().Replace(' ', '-')
             : ProjectKey.Trim();
 
-        // Ustvari kategorijo
-        var category = await Context.Client.Rest.CreateGuildChannelAsync(
-            guildId,
-            new GuildChannelProperties(ProjectName, ChannelType.CategoryChannel)
-        );
-
         await using var connection = database.CreateConnection();
         await connection.OpenAsync();
-        using var transaction = connection.BeginTransaction();
-        async Task ExecuteDatabase(string sql, params (string Name, object? Value)[] parameters)
+
+        long serverId;
+        using (var transaction = connection.BeginTransaction())
         {
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = sql;
-            foreach (var parameter in parameters)
-                command.Parameters.AddWithValue(parameter.Name, parameter.Value ?? DBNull.Value);
-            await command.ExecuteNonQueryAsync();
+            await ExecuteDatabase(connection, transaction, """
+                INSERT INTO Server (DiscordGuildID, Name) VALUES ($guild, $name)
+                ON CONFLICT(DiscordGuildID) DO UPDATE SET Name=excluded.Name;
+                """, ("$guild", guildId.ToString()), ("$name", Context.Guild.Name));
+            serverId = await ScalarDatabase(connection, transaction,
+                "SELECT ID FROM Server WHERE DiscordGuildID=$guild;",
+                ("$guild", guildId.ToString()));
+
+            await ExecuteDatabase(connection, transaction, UpsertProjectSql,
+                ("$server", serverId), ("$key", key), ("$name", ProjectName),
+                ("$category", DBNull.Value), ("$repository", RepositoryUrl), ("$jira", jiraProjectKey));
+
+            long? storedServerId = await NullableScalarDatabase(connection, transaction,
+                "SELECT ServerID FROM Project WHERE Key=$key;", ("$key", key));
+            if (storedServerId is null)
+                throw new InvalidOperationException("The project could not be provisioned.");
+            if (storedServerId != serverId)
+            {
+                await transaction.RollbackAsync();
+                await ModifyResponseAsync(message =>
+                    message.Content = $"Project key `{key}` is already used by another server.");
+                return;
+            }
+
+            await ExecuteDatabase(connection, transaction, """
+                UPDATE Project SET Name=$name, RepositoryURL=COALESCE($repository, RepositoryURL),
+                    JiraProjectKey=COALESCE($jira, JiraProjectKey)
+                WHERE Key=$key AND ServerID=$server;
+                """, ("$name", ProjectName), ("$repository", RepositoryUrl),
+                ("$jira", jiraProjectKey), ("$key", key), ("$server", serverId));
+
+            long userId = await DatabaseQueries.EnsureUserAsync(connection, transaction,
+                Context.User.Id.ToString(), default);
+            await ExecuteDatabase(connection, transaction, """
+                INSERT INTO Member (UserID, ServerID, DisplayName)
+                VALUES ($user, $server, $name)
+                ON CONFLICT(UserID, ServerID) DO UPDATE SET
+                    DisplayName=excluded.DisplayName, LeftAt=NULL;
+                """, ("$user", userId), ("$server", serverId),
+                ("$name", Context.User.GlobalName ?? Context.User.Username));
+            transaction.Commit();
         }
 
-        await ExecuteDatabase("""
-            INSERT INTO Server (DiscordGuildID, Name) VALUES ($guild, $name)
-            ON CONFLICT(DiscordGuildID) DO UPDATE SET Name=excluded.Name;
-            """, ("$guild", guildId.ToString()), ("$name", Context.Guild.Name));
-        await ExecuteDatabase(UpsertProjectSql, ("$guild", guildId.ToString()), ("$key", key), ("$name", ProjectName),
-            ("$category", category.Id.ToString()),
-            ("$repository", (object?)RepositoryUrl), ("$jira", jiraProjectKey));
-
-        // Ustvari kanale znotraj kategorije
-        foreach(var (channelName, channelType, discordType) in Channels)
+        long projectId;
+        string? savedCategoryId;
+        using (var project = connection.CreateCommand())
         {
-            var channel = new GuildChannelProperties(
-                channelName,
-                discordType
-            );
-
-            channel.ParentId = category.Id;
-
-            var created = await Context.Client.Rest.CreateGuildChannelAsync(guildId, channel);
-            await ExecuteDatabase("""
-                INSERT INTO Channel (ProjectID, DiscordChannelID, Name, Type)
-                SELECT ID, $channel, $name, $type FROM Project WHERE Key=$key
-                ON CONFLICT(DiscordChannelID) DO UPDATE SET
-                    ProjectID=excluded.ProjectID, Name=excluded.Name, Type=excluded.Type;
-                """, ("$key", key), ("$channel", created.Id.ToString()),
-                ("$name", channelName), ("$type", channelType));
+            project.CommandText = """
+                SELECT ID, DiscordCategoryID FROM Project
+                WHERE Key=$key AND ServerID=$server;
+                """;
+            project.Parameters.AddWithValue("$key", key);
+            project.Parameters.AddWithValue("$server", serverId);
+            await using var reader = await project.ExecuteReaderAsync();
+            if (!await reader.ReadAsync())
+                throw new InvalidOperationException("The project could not be loaded after provisioning.");
+            projectId = reader.GetInt64(0);
+            savedCategoryId = reader[1] is DBNull ? null : (string)reader[1];
         }
 
-        await transaction.CommitAsync();
+        var category = await EnsureCategoryAsync(connection, projectId, guildId, savedCategoryId, ProjectName);
+        foreach (var channel in Channels)
+            await EnsureChannelAsync(connection, projectId, guildId, category.Id, channel);
+
         await ModifyResponseAsync(message =>
-            message.Content = $"Project **{ProjectName}** has been created and linked as `{key}`.");
+            message.Content = $"Project **{ProjectName}** is ready as `{key}` in {category.Name}.");
+    }
+
+    private async Task<CategoryGuildChannel> EnsureCategoryAsync(SqliteConnection connection, long projectId,
+        ulong guildId, string? savedCategoryId, string name)
+    {
+        if (ulong.TryParse(savedCategoryId, out var categoryId))
+        {
+            try
+            {
+                if (await Context.Client.Rest.GetChannelAsync(categoryId) is CategoryGuildChannel category &&
+                    category.GuildId == guildId)
+                    return category;
+            }
+            catch (RestException error) when ((int)error.StatusCode == 404)
+            {
+            }
+        }
+
+        var created = await Context.Client.Rest.CreateGuildChannelAsync(guildId,
+            new GuildChannelProperties(name, ChannelType.CategoryChannel));
+        if (created is not CategoryGuildChannel createdCategory || createdCategory.GuildId != guildId)
+            throw new InvalidOperationException("Discord did not create a category in the requested server.");
+
+        try
+        {
+            using var save = connection.CreateCommand();
+            save.CommandText = """
+                UPDATE Project SET DiscordCategoryID=$category
+                WHERE ID=$project AND ServerID=(SELECT ID FROM Server WHERE DiscordGuildID=$guild);
+                """;
+            save.Parameters.AddWithValue("$category", created.Id.ToString());
+            save.Parameters.AddWithValue("$project", projectId);
+            save.Parameters.AddWithValue("$guild", guildId.ToString());
+            if (await save.ExecuteNonQueryAsync() != 1)
+                throw new InvalidOperationException("The project category could not be saved.");
+        }
+        catch (Exception saveError)
+        {
+            await DeleteOrphanAsync(created.Id, "category", saveError);
+            throw;
+        }
+
+        return createdCategory;
+    }
+
+    private async Task EnsureChannelAsync(SqliteConnection connection, long projectId, ulong guildId,
+        ulong categoryId, (string Name, string Type, ChannelType DiscordType) mapping)
+    {
+        var saved = await FindChannelAsync(connection, projectId, mapping.Name, mapping.Type);
+        if (saved is { DiscordId: { } discordId })
+        {
+            try
+            {
+                var existing = await Context.Client.Rest.GetChannelAsync(discordId);
+                if (existing is IGuildChannel guildChannel &&
+                    IsExpectedChannel(guildChannel, mapping.DiscordType, guildId, categoryId))
+                    return;
+            }
+            catch (RestException error) when ((int)error.StatusCode == 404)
+            {
+            }
+        }
+
+        var properties = new GuildChannelProperties(mapping.Name, mapping.DiscordType)
+        {
+            ParentId = categoryId
+        };
+        var created = await Context.Client.Rest.CreateGuildChannelAsync(guildId, properties);
+        if (!IsExpectedChannel(created, mapping.DiscordType, guildId, categoryId))
+            throw new InvalidOperationException($"Discord created an unexpected channel for #{mapping.Name}.");
+
+        try
+        {
+            using var save = connection.CreateCommand();
+            save.CommandText = saved is null
+                ? """
+                  INSERT INTO Channel (ProjectID, DiscordChannelID, Name, Type)
+                  VALUES ($project, $channel, $name, $type);
+                  """
+                : """
+                  UPDATE Channel SET DiscordChannelID=$channel
+                  WHERE ID=$id AND ProjectID=$project;
+                  """;
+            save.Parameters.AddWithValue("$project", projectId);
+            save.Parameters.AddWithValue("$channel", created.Id.ToString());
+            if (saved is null)
+            {
+                save.Parameters.AddWithValue("$name", mapping.Name);
+                save.Parameters.AddWithValue("$type", mapping.Type);
+            }
+            else
+                save.Parameters.AddWithValue("$id", saved.Value.RowId);
+            if (await save.ExecuteNonQueryAsync() != 1)
+                throw new InvalidOperationException($"The project channel #{mapping.Name} could not be saved.");
+        }
+        catch (Exception saveError)
+        {
+            await DeleteOrphanAsync(created.Id, $"channel #{mapping.Name}", saveError);
+            throw;
+        }
+    }
+
+    private static bool IsExpectedChannel(IGuildChannel channel, ChannelType expectedType, ulong guildId, ulong categoryId)
+    {
+        bool expected = expectedType switch
+        {
+            ChannelType.ForumGuildChannel => channel is ForumGuildChannel,
+            ChannelType.TextGuildChannel => channel is TextGuildChannel,
+            _ => false
+        };
+        ulong? parentId = channel switch
+        {
+            TextGuildChannel text => text.ParentId,
+            ForumGuildChannel forum => forum.ParentId,
+            _ => null
+        };
+        return expected && channel.GuildId == guildId && parentId == categoryId;
+    }
+
+    private async Task DeleteOrphanAsync(ulong channelId, string resourceName, Exception saveError)
+    {
+        try
+        {
+            await Context.Client.Rest.DeleteChannelAsync(channelId);
+        }
+        catch (Exception cleanupError)
+        {
+            logger.LogError(cleanupError,
+                "Could not delete orphan Discord {ResourceName} {ChannelId} after its database save failed.",
+                resourceName, channelId);
+        }
+
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(saveError).Throw();
+    }
+
+    private static async Task<(long RowId, ulong? DiscordId)?> FindChannelAsync(SqliteConnection connection,
+        long projectId, string name, string type)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT ID, DiscordChannelID FROM Channel
+            WHERE ProjectID=$project AND Name=$name AND Type=$type
+            ORDER BY ID DESC LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$project", projectId);
+        command.Parameters.AddWithValue("$name", name);
+        command.Parameters.AddWithValue("$type", type);
+        await using var reader = await command.ExecuteReaderAsync();
+        if (!await reader.ReadAsync())
+            return null;
+        ulong? channelId = reader[1] is DBNull ? null :
+            ulong.TryParse((string)reader[1], out var parsed) ? parsed : null;
+        return (reader.GetInt64(0), channelId);
+    }
+
+    private static async Task ExecuteDatabase(SqliteConnection connection, SqliteTransaction transaction,
+        string sql, params (string Name, object? Value)[] parameters)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        foreach (var parameter in parameters)
+            command.Parameters.AddWithValue(parameter.Name, parameter.Value ?? DBNull.Value);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<long> ScalarDatabase(SqliteConnection connection, SqliteTransaction transaction,
+        string sql, params (string Name, object? Value)[] parameters)
+    {
+        return Convert.ToInt64(await NullableScalarDatabase(connection, transaction, sql, parameters));
+    }
+
+    private static async Task<long?> NullableScalarDatabase(SqliteConnection connection, SqliteTransaction transaction,
+        string sql, params (string Name, object? Value)[] parameters)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        foreach (var parameter in parameters)
+            command.Parameters.AddWithValue(parameter.Name, parameter.Value ?? DBNull.Value);
+        var value = await command.ExecuteScalarAsync();
+        return value is null or DBNull ? null : Convert.ToInt64(value);
     }
 }
