@@ -1,15 +1,18 @@
 using Microsoft.Data.Sqlite;
 using NetCord;
+using NetCord.Gateway;
 using NetCord.Rest;
 using NetCord.Services.ApplicationCommands;
 using Swarm.Server.Db;
 
 namespace DiscordBot.Commands;
 
-public sealed class CleanProject(DatabaseService database, RestClient rest)
+public sealed class CleanProject(DatabaseService database, RestClient rest, ILogger<CleanProject> logger)
     : ApplicationCommandModule<ApplicationCommandContext>
 {
-    [SlashCommand("clean-project", "Delete a project's channels and category")]
+    private enum CategoryOutcome { Deleted, AlreadyMissing, KeptForOtherChannels, NotInServer, Failed }
+
+    [SlashCommand("clean-project", "Delete the channels Swarm created for a project, then its category")]
     public async Task Execute(string ProjectKey)
     {
         if (Context.Guild is null)
@@ -23,13 +26,25 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
         }
 
         await RespondAsync(InteractionCallback.DeferredMessage(MessageFlags.Ephemeral));
-        if (!await ProjectCommandAuthorization.IsAuthorizedAsync(rest, Context.Guild.Id,
-            Context.Guild.OwnerId, Context.User.Id, default))
+        string reply;
+        try
         {
-            await ModifyResponseAsync(message =>
-                message.Content = "You need Manage Channels permission or the Owner/Admin role to clean a project.");
-            return;
+            reply = await CleanAsync(Context.Guild, ProjectKey);
         }
+        catch (Exception error)
+        {
+            logger.LogError(error, "/clean-project failed for {ProjectKey}.", ProjectKey);
+            reply = $"Cleaning `{ProjectKey}` failed partway; channels deleted so far were recorded. " +
+                "Run the command again to finish.";
+        }
+        await ModifyResponseAsync(message => message.Content = reply);
+    }
+
+    private async Task<string> CleanAsync(Guild guild, string projectKey)
+    {
+        if (!await ProjectCommandAuthorization.IsAuthorizedAsync(rest, guild.Id, guild.OwnerId, Context.User.Id,
+            default))
+            return "You need Manage Channels permission or the Owner/Admin role to clean a project.";
 
         await using var connection = database.CreateConnection();
         await connection.OpenAsync();
@@ -44,28 +59,20 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
                 JOIN Server s ON s.ID=p.ServerID
                 WHERE p.Key=$key AND s.DiscordGuildID=$guild;
                 """;
-            project.Parameters.AddWithValue("$key", ProjectKey);
-            project.Parameters.AddWithValue("$guild", Context.Guild.Id.ToString());
+            project.Parameters.AddWithValue("$key", projectKey);
+            project.Parameters.AddWithValue("$guild", guild.Id.ToString());
             await using var reader = await project.ExecuteReaderAsync();
             if (!await reader.ReadAsync())
-            {
-                await ModifyResponseAsync(message =>
-                    message.Content = $"Project `{ProjectKey}` was not found in this server.");
-                return;
-            }
-
+                return $"Project `{projectKey}` was not found in this server.";
             projectId = reader.GetInt64(0);
             categoryValue = reader[1] is DBNull ? null : (string)reader[1];
         }
 
         if (!ulong.TryParse(categoryValue, out var categoryId))
-        {
-            await ModifyResponseAsync(message =>
-                message.Content = $"Project `{ProjectKey}` has no Discord category saved.");
-            return;
-        }
+            return $"Project `{projectKey}` has no Discord category saved.";
 
-        var channelRows = new Dictionary<ulong, long?>();
+        // Only channels Swarm saved for this project are deleted; channels people added by hand stay.
+        var savedChannels = new Dictionary<ulong, long>();
         using (var channels = connection.CreateCommand())
         {
             channels.CommandText = """
@@ -75,109 +82,146 @@ public sealed class CleanProject(DatabaseService database, RestClient rest)
             channels.Parameters.AddWithValue("$project", projectId);
             await using var reader = await channels.ExecuteReaderAsync();
             while (await reader.ReadAsync())
-            {
-                if (!ulong.TryParse((string)reader[1], out var channelId))
-                    throw new InvalidOperationException("A saved Discord channel ID is invalid.");
-                channelRows[channelId] = reader.GetInt64(0);
-            }
+                if (ulong.TryParse((string)reader[1], out var channelId))
+                    savedChannels[channelId] = reader.GetInt64(0);
         }
 
-        foreach (var channel in Context.Guild.Channels.Values)
+        int deletedChannels = 0, skippedChannels = 0, failedChannels = 0;
+        var goneChannelRows = new List<long>();
+        var goneChannelIds = new HashSet<ulong>();
+        CategoryOutcome category = CategoryOutcome.Failed;
+        try
         {
-            if (GetParentId(channel) == categoryId)
-                channelRows.TryAdd(channel.Id, null);
-        }
+            foreach (var (channelId, rowId) in savedChannels)
+            {
+                try
+                {
+                    Channel channel;
+                    try
+                    {
+                        channel = await rest.GetChannelAsync(channelId);
+                    }
+                    catch (RestException error) when ((int)error.StatusCode == 404)
+                    {
+                        goneChannelRows.Add(rowId);
+                        goneChannelIds.Add(channelId);
+                        continue;
+                    }
 
-        int deletedChannels = 0;
-        int skippedChannels = 0;
-        var deletedChannelRows = new List<long>();
-        foreach (var (channelId, rowId) in channelRows)
+                    if (channel is not IGuildChannel guildChannel || guildChannel.GuildId != guild.Id ||
+                        GetParentId(guildChannel) != categoryId || channel is GuildThread or CategoryGuildChannel)
+                    {
+                        skippedChannels++;
+                        continue;
+                    }
+
+                    await rest.DeleteChannelAsync(channelId);
+                    goneChannelRows.Add(rowId);
+                    goneChannelIds.Add(channelId);
+                    deletedChannels++;
+                }
+                catch (RestException error)
+                {
+                    failedChannels++;
+                    logger.LogWarning(error, "/clean-project could not delete channel {ChannelId}.", channelId);
+                }
+            }
+
+            category = await DeleteCategoryAsync(guild, categoryId, goneChannelIds);
+        }
+        finally
         {
-            Channel channel;
-            try
-            {
-                channel = await rest.GetChannelAsync(channelId);
-            }
-            catch (RestException error) when ((int)error.StatusCode == 404)
-            {
-                if (rowId is long missingRowId)
-                    deletedChannelRows.Add(missingRowId);
-                continue;
-            }
-
-            if (channel is not IGuildChannel guildChannel || guildChannel.GuildId != Context.Guild.Id ||
-                GetParentId(guildChannel) != categoryId || channel is GuildThread or CategoryGuildChannel)
-            {
-                skippedChannels++;
-                continue;
-            }
-
-            await rest.DeleteChannelAsync(channelId);
-            if (rowId is long deletedRowId)
-                deletedChannelRows.Add(deletedRowId);
-            deletedChannels++;
+            // Record what is already gone in Discord even when a later step failed.
+            await RecordCleanupAsync(connection, projectId, goneChannelRows,
+                category is CategoryOutcome.Deleted or CategoryOutcome.AlreadyMissing);
         }
 
-        bool categoryDeleted = false;
+        string categoryResult = category switch
+        {
+            CategoryOutcome.Deleted => "Deleted the project category.",
+            CategoryOutcome.AlreadyMissing => "The project category was already gone.",
+            CategoryOutcome.KeptForOtherChannels =>
+                "Kept the project category because it still holds channels Swarm did not create.",
+            CategoryOutcome.NotInServer => "The saved category is not a category in this server, so it was left alone.",
+            _ => "Could not delete the project category; run the command again to retry."
+        };
+        string result = $"Deleted {deletedChannels} Swarm channel(s) for `{projectKey}`. {categoryResult}";
+        if (skippedChannels > 0)
+            result += $" Skipped {skippedChannels} saved channel(s) that were moved out of the project category.";
+        if (failedChannels > 0)
+            result += $" {failedChannels} channel(s) could not be deleted; run the command again to retry.";
+        return result;
+    }
+
+    private async Task<CategoryOutcome> DeleteCategoryAsync(Guild guild, ulong categoryId,
+        IReadOnlySet<ulong> goneChannelIds)
+    {
         try
         {
             var channel = await rest.GetChannelAsync(categoryId);
-            if (channel is not CategoryGuildChannel category || category.GuildId != Context.Guild.Id)
-                throw new InvalidOperationException("The saved project category does not belong to this server.");
+            if (channel is not CategoryGuildChannel category || category.GuildId != guild.Id)
+                return CategoryOutcome.NotInServer;
+
+            // Deleting a category would leave its remaining channels uncategorised, so keep it.
+            if (guild.Channels.Values.Any(other => GetParentId(other) == categoryId && !goneChannelIds.Contains(other.Id)))
+                return CategoryOutcome.KeptForOtherChannels;
 
             await category.DeleteAsync(null, default);
-            categoryDeleted = true;
+            return CategoryOutcome.Deleted;
         }
         catch (RestException error) when ((int)error.StatusCode == 404)
         {
-            categoryDeleted = true;
+            return CategoryOutcome.AlreadyMissing;
         }
-
-        using (var transaction = connection.BeginTransaction())
+        catch (RestException error)
         {
-            foreach (long channelRowId in deletedChannelRows)
-            {
-                using var cleanup = connection.CreateCommand();
-                cleanup.Transaction = transaction;
-                cleanup.CommandText = """
-                    DELETE FROM IssueThread
-                    WHERE ProjectID=$project AND ThreadID IN
-                        (SELECT ID FROM Thread WHERE ChannelID=$channel);
-                    UPDATE Document SET ThreadID=NULL
-                    WHERE ThreadID IN (SELECT ID FROM Thread WHERE ChannelID=$channel);
-                    UPDATE Thread SET DeletedAt=COALESCE(DeletedAt, $now) WHERE ChannelID=$channel;
-                    UPDATE Channel SET DiscordChannelID=NULL WHERE ID=$channel AND ProjectID=$project;
-                    """;
-                cleanup.Parameters.AddWithValue("$channel", channelRowId);
-                cleanup.Parameters.AddWithValue("$project", projectId);
-                cleanup.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
-                await cleanup.ExecuteNonQueryAsync();
-            }
+            logger.LogWarning(error, "/clean-project could not delete category {CategoryId}.", categoryId);
+            return CategoryOutcome.Failed;
+        }
+    }
 
-            if (categoryDeleted)
-            {
-                using var cleanup = connection.CreateCommand();
-                cleanup.Transaction = transaction;
-                cleanup.CommandText = """
-                    DELETE FROM IssueThread WHERE ProjectID=$project;
-                    UPDATE Project SET DiscordCategoryID=NULL WHERE ID=$project;
-                    """;
-                cleanup.Parameters.AddWithValue("$project", projectId);
-                await cleanup.ExecuteNonQueryAsync();
-            }
-            transaction.Commit();
+    private static async Task RecordCleanupAsync(SqliteConnection connection, long projectId,
+        IReadOnlyList<long> goneChannelRows, bool categoryGone)
+    {
+        using var transaction = connection.BeginTransaction();
+        foreach (long channelRowId in goneChannelRows)
+        {
+            using var cleanup = connection.CreateCommand();
+            cleanup.Transaction = transaction;
+            cleanup.CommandText = """
+                DELETE FROM IssueThread
+                WHERE ProjectID=$project AND ThreadID IN
+                    (SELECT ID FROM Thread WHERE ChannelID=$channel);
+                UPDATE Document SET ThreadID=NULL
+                WHERE ThreadID IN (SELECT ID FROM Thread WHERE ChannelID=$channel);
+                UPDATE Thread SET DeletedAt=COALESCE(DeletedAt, $now) WHERE ChannelID=$channel;
+                UPDATE Channel SET DiscordChannelID=NULL WHERE ID=$channel AND ProjectID=$project;
+                """;
+            cleanup.Parameters.AddWithValue("$channel", channelRowId);
+            cleanup.Parameters.AddWithValue("$project", projectId);
+            cleanup.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+            await cleanup.ExecuteNonQueryAsync();
         }
 
-        string categoryResult = categoryDeleted ? "and its category" : "(category was already missing)";
-        await ModifyResponseAsync(message =>
-            message.Content = $"Deleted {deletedChannels} channel(s) {categoryResult} for `{ProjectKey}`. " +
-                $"Skipped {skippedChannels} channel(s) that were not direct children of the project category.");
+        if (categoryGone)
+        {
+            using var cleanup = connection.CreateCommand();
+            cleanup.Transaction = transaction;
+            cleanup.CommandText = """
+                DELETE FROM IssueThread WHERE ProjectID=$project;
+                UPDATE Project SET DiscordCategoryID=NULL WHERE ID=$project;
+                """;
+            cleanup.Parameters.AddWithValue("$project", projectId);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+        transaction.Commit();
     }
 
     private static ulong? GetParentId(IGuildChannel channel) => channel switch
     {
         TextGuildChannel text => text.ParentId,
         ForumGuildChannel forum => forum.ParentId,
+        IVoiceGuildChannel voice => voice.ParentId,
         _ => null
     };
 }
