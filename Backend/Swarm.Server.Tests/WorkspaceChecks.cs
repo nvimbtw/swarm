@@ -85,6 +85,35 @@ static class WorkspaceChecks
             "All nineteen diagram tables and MachineCredential exist");
         Check(await Scalar("SELECT COUNT(*) FROM pragma_table_info('DocumentRevision') WHERE name='PublishClaimedAt';") == 1,
             "Existing databases receive the document publishing claim column");
+<<<<<<< Updated upstream
+=======
+        var epic = (await Call("initiative", "create", new(sessionId, Title: "Agent collaboration", BriefMarkdown: "Large goal"))).GetProperty("item");
+        long epicId = epic.GetProperty("id").GetInt64();
+        var feature = (await Call("work_item", "create", new(sessionId, Title: "Search 100%_ literally",
+            Type: "feature", InitiativeId: epicId))).GetProperty("item");
+        long featureId = feature.GetProperty("id").GetInt64();
+        Check(feature.GetProperty("initiativeTitle").GetString() == "Agent collaboration", "JOIN reads the epic title");
+        var issue = (await Call("work_item", "create", new(sessionId, Title: "Fix search", Type: "issue", InitiativeId: epicId))).GetProperty("item");
+        long issueId = issue.GetProperty("id").GetInt64();
+        var children = await Call("work_item", "list", new(sessionId, InitiativeId: epicId, Status: "open", Limit: 1));
+        Check(children.GetProperty("total").GetInt64() == 2 && children.GetProperty("items").GetArrayLength() == 1,
+            "An epic contains peer issues/features and lists are bounded");
+        long cursor = children.GetProperty("nextAfterId").GetInt64();
+        var secondPage = await Call("work_item", "list", new(sessionId, InitiativeId: epicId, Limit: 1, AfterId: cursor));
+        Check(secondPage.GetProperty("items")[0].GetProperty("id").GetInt64() == issueId &&
+            secondPage.GetProperty("nextAfterId").ValueKind == JsonValueKind.Null, "Stable pagination has no duplicate items");
+        var literal = await Call("work_item", "list", new(sessionId, Query: "%_"));
+        Check(literal.GetProperty("total").GetInt64() == 1, "Search escapes SQL LIKE wildcards");
+        var empty = await Call("work_item", "list", new(sessionId, Query: "' OR 1=1 --"));
+        Check(empty.GetProperty("items").GetArrayLength() == 0, "Search parameters remain data");
+        await Reject("initiative_has_work_items", () => Call("initiative", "delete", new(sessionId, Id: epicId, ExpectedVersion: 1)));
+        await Call("initiative", "update", new(sessionId, Id: epicId, Title: "Bigger goal", ExpectedVersion: 1));
+        await Reject("version_conflict_read_again", () => Call("initiative", "update", new(sessionId, Id: epicId, Title: "Stale", ExpectedVersion: 1)));
+        await Reject("invalid_workspace_request", () => Call("work_item", "create", new(sessionId, Title: "bad", Type: "epic")));
+        await Reject("invalid_workspace_request", () => Call("document", "create", new(sessionId, Title: "   ")));
+        await Reject("initiative_unavailable_in_project", () => Call("work_item", "create", new(sessionId, Title: "bad", Type: "issue", InitiativeId: 999999)));
+
+>>>>>>> Stashed changes
         var doc = (await Call("document", "create", new(sessionId, Title: "Design", Markdown: "First revision"))).GetProperty("item");
         long documentId = doc.GetProperty("id").GetInt64();
         await Call("document", "update", new(sessionId, Id: documentId, Markdown: "Second revision", ExpectedVersion: 1));
@@ -124,12 +153,15 @@ static class WorkspaceChecks
             claimTime, staleBefore, default), "Stale publisher claims can be recovered after a process interruption");
         await WorkspaceDiscordPublisher.ReleaseRevisionClaimAsync(claimConnectionOne, documentId, 2,
             claimTime, default);
+<<<<<<< Updated upstream
         var retryPublisher = new RecordingPublisher();
         await new DocumentPublishRetryWorker(database, retryPublisher,
             NullLogger<DocumentPublishRetryWorker>.Instance).RetryAllAsync(default);
         long documentProject = await Scalar($"SELECT ProjectID FROM Document WHERE ID={documentId};");
         Check(retryPublisher.Projects.SequenceEqual([documentProject]),
             "The retry worker republishes pending revisions without waiting for another document write");
+=======
+>>>>>>> Stashed changes
         await Reject("version_conflict_read_again", () => Call("document", "update", new(sessionId, Id: documentId, Markdown: "stale", ExpectedVersion: 1)));
         Check(await Scalar("SELECT COUNT(*) FROM DocumentRevision;") == 2, "Failed edits do not insert a revision");
 
