@@ -14,7 +14,7 @@ export function Sidebar({ theme, onToggleTheme }: SidebarProps) {
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-60 flex-col border-r border-line bg-surface lg:flex">
       <div className="relative overflow-hidden px-5 py-5">
         <SectionTexture />
-        <Link to="/admin" className="relative font-display text-xl font-medium text-ink">
+        <Link to="/" className="relative rounded-control font-display text-xl font-medium text-ink">
           Swarm
         </Link>
       </div>

@@ -20,6 +20,16 @@ JIRA_API_TOKEN=...   # https://id.atlassian.com/manage-profile/security/api-toke
 
 Then map each Swarm project to its Jira project key, either with `/setup-project jira-project:SWARM` in Discord or with `JiraProjectKey` in the project configuration (see below). The key is stored in `Project.JiraProjectKey`; projects without one return `jira_project_not_configured`. Like `RepositoryUrl`, omitting the setting later keeps the stored key.
 
+### Optional: deleting old Done issues
+
+The backend can permanently delete Jira issues that have been in the Done status category, with no update, for a set number of days. It is **off by default**, because Jira Cloud has no recycle bin for deleted issues. To turn it on, set a retention period in days (1–36500):
+
+```dotenv
+JIRA_DONE_RETENTION_DAYS=30   # or Jira:DoneRetentionDays in appsettings, which wins
+```
+
+The cleanup runs once at startup and then every 24 hours, only in Jira projects mapped to a Swarm project. Any edit, comment or transition resets an issue's age. Subtasks are never deleted along with their parent; an issue Jira refuses to delete (for example one that still has subtasks, or when the Jira account lacks the **Delete issues** permission) is logged and tried again on the next run. An unusable value leaves the cleanup off and logs a warning at startup.
+
 ## Dashboard work API
 
 The dashboard reads issue summaries through the backend, which uses the server-side Jira credentials above:

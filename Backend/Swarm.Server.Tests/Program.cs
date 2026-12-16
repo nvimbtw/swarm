@@ -300,6 +300,7 @@ Console.WriteLine("Pairing and session ownership checks passed.");
 await DiscordChatClientChecks.RunAsync();
 await WorkspaceChecks.RunAsync();
 await JiraChecks.RunAsync();
+await DoneCleanupChecks.RunAsync();
 await SessionLifecycleChecks.RunAsync();
 await WorkerDefaultChecks.RunAsync();
 await SwarmAccessChecks.RunAsync();

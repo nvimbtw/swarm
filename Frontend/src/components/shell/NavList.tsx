@@ -22,10 +22,12 @@ export function NavList({ onNavigate, variant = 'sidebar' }: NavListProps) {
             className={({ isActive }) =>
               cn(
                 'relative flex items-center rounded-control text-sm transition-colors duration-[var(--duration-fast)]',
-                isBar ? 'gap-1.5 px-1.5 py-2 sm:gap-2.5 sm:px-3' : 'gap-3 py-2 pl-4 pr-3',
+                isBar
+                  ? 'min-h-11 gap-1.5 px-1.5 py-2 sm:gap-2.5 sm:px-3'
+                  : 'gap-3 py-2 pl-4 pr-3',
                 isActive
                   ? 'font-medium text-primary'
-                  : 'text-ink-muted hover:bg-hover hover:text-ink',
+                  : 'text-ink-muted hover:bg-hover hover:text-ink active:bg-selected',
               )
             }
           >

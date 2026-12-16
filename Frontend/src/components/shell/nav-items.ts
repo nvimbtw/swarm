@@ -1,5 +1,5 @@
 import type { ComponentType, SVGProps } from 'react'
-import { AdminIcon, OverviewIcon, SessionsIcon, WorkIcon } from '../ui/icons'
+import { AdminIcon, OverviewIcon, WorkIcon } from '../ui/icons'
 
 export interface NavItem {
   to: string
@@ -10,6 +10,5 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { to: '/overview', label: 'Overview', icon: OverviewIcon },
   { to: '/work', label: 'Work', icon: WorkIcon },
-  { to: '/sessions', label: 'Sessions', icon: SessionsIcon },
   { to: '/admin', label: 'Admin', icon: AdminIcon },
 ]

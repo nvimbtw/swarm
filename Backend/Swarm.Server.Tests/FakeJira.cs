@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -24,6 +25,8 @@ sealed class FakeJira : HttpMessageHandler
     public ConcurrentQueue<(string Method, string Path, string? Body)> Requests { get; } = new();
     /// <summary>Return a response to short-circuit a request (used for 401/5xx scenarios).</summary>
     public Func<HttpRequestMessage, HttpResponseMessage?>? Override { get; set; }
+    /// <summary>Clock used to evaluate relative JQL dates such as <c>updated &lt;= -30d</c>.</summary>
+    public DateTimeOffset Now { get; set; } = new(2026, 12, 9, 9, 0, 0, TimeSpan.Zero);
 
     private readonly object gate = new();
     private readonly Dictionary<string, JsonObject> issues = new();
@@ -52,6 +55,27 @@ sealed class FakeJira : HttpMessageHandler
 
     /// <summary>Simulates a person deleting the issue directly in Jira.</summary>
     public bool Delete(string key) { lock (gate) return issues.Remove(key); }
+
+    /// <summary>Adds an issue with chosen type, status and last-updated time for cleanup/search checks.</summary>
+    public string SeedIssue(string summary, string status = "To Do", DateTimeOffset? updated = null,
+        string type = "Task", string? parent = null)
+    {
+        lock (gate)
+        {
+            string key = $"{Project}-{nextNumber++}";
+            string id = (nextId++).ToString();
+            string typeId = IssueTypes.Single(t => t.Name.Equals(type, StringComparison.OrdinalIgnoreCase)).Id;
+            string timestamp = (updated ?? Now).ToUniversalTime()
+                .ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture) + "+0000";
+            issues[key] = new JsonObject
+            {
+                ["id"] = id, ["key"] = key, ["typeId"] = typeId, ["status"] = status,
+                ["summary"] = summary, ["description"] = null, ["labels"] = new JsonArray(),
+                ["priority"] = "Medium", ["parent"] = parent, ["created"] = timestamp, ["updated"] = timestamp
+            };
+            return key;
+        }
+    }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
@@ -84,6 +108,11 @@ sealed class FakeJira : HttpMessageHandler
                 bool transitions = match.Groups[2].Success;
                 if (request.Method == HttpMethod.Get && !transitions) return Json(HttpStatusCode.OK, Render(issue));
                 if (request.Method == HttpMethod.Put && !transitions) return Edit(issue, json!);
+                if (request.Method == HttpMethod.Delete && !transitions)
+                {
+                    issues.Remove(issue["key"]!.GetValue<string>());
+                    return new HttpResponseMessage(HttpStatusCode.NoContent);
+                }
                 if (request.Method == HttpMethod.Get) return Json(HttpStatusCode.OK, ListTransitions(issue));
                 if (request.Method == HttpMethod.Post) return Transition(issue, json!);
             }
@@ -295,13 +324,16 @@ sealed class FakeJira : HttpMessageHandler
         return Json(HttpStatusCode.OK, response);
     }
 
-    private static bool Matches(JsonObject issue, string clause)
+    private bool Matches(JsonObject issue, string clause)
     {
         static string Unquote(string value) => value.Trim().Trim('"').Replace("\\\"", "\"").Replace("\\\\", "\\");
         string typeId = issue["typeId"]!.GetValue<string>();
         string typeName = IssueTypes.Single(t => t.Id == typeId).Name;
         Match m;
         if ((m = Regex.Match(clause, "^project = (.+)$")).Success) return Unquote(m.Groups[1].Value) == Project;
+        if ((m = Regex.Match(clause, @"^project in \((.+)\)$")).Success)
+            return m.Groups[1].Value.Split(',').Select(part => Unquote(part.Trim()))
+                .Contains(Project, StringComparer.OrdinalIgnoreCase);
         if ((m = Regex.Match(clause, "^issuetype (!?=) (.+)$")).Success)
         {
             string value = Unquote(m.Groups[2].Value);
@@ -311,6 +343,10 @@ sealed class FakeJira : HttpMessageHandler
         if ((m = Regex.Match(clause, "^status = (.+)$")).Success)
             return Unquote(m.Groups[1].Value).Equals(issue["status"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         if (clause == "statusCategory != Done") return issue["status"]!.GetValue<string>() != "Done";
+        if (clause == "statusCategory = Done") return issue["status"]!.GetValue<string>() == "Done";
+        if ((m = Regex.Match(clause, @"^updated <= -(\d+)d$")).Success)
+            return DateTimeOffset.TryParse(issue["updated"]!.GetValue<string>(), CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var updated) && updated <= Now.AddDays(-int.Parse(m.Groups[1].Value));
         if ((m = Regex.Match(clause, "^parent = (.+)$")).Success) return issue["parent"]?.GetValue<string>() == m.Groups[1].Value;
         if ((m = Regex.Match(clause, "^summary ~ (.+)$")).Success)
             return Unquote(m.Groups[1].Value).Split(' ').All(word =>

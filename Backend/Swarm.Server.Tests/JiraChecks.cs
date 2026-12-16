@@ -73,7 +73,7 @@ static class JiraChecks
             content[4]!["content"]![0]!["text"]!.GetValue<string>() == "var x = 1;", "Code blocks keep language and text");
 
         string back = AdfMarkdown.ToMarkdown(JsonSerializer.SerializeToElement(adf));
-        const string expected = """
+        string expected = """
             # Goal
 
             Ship **search** with *filters*, `code`, ~~old~~ and [docs](https://example.com/a). Second line joins the paragraph.
@@ -92,7 +92,7 @@ static class JiraChecks
             > quoted text
 
             ---
-            """;
+            """.ReplaceLineEndings("\n");
         Check(back == expected, "ADF converts back to equivalent Markdown:\n" + back);
         Check(AdfMarkdown.ToMarkdown(JsonSerializer.SerializeToElement(AdfMarkdown.ToAdf(back))) == expected,
             "Markdown → ADF → Markdown is stable");
@@ -238,7 +238,8 @@ static class JiraChecks
             createBody["fields"]!["project"]!["key"]!.GetValue<string>() == "SWARM", "Initiatives are created as Epics in the mapped project");
         Check(createBody["fields"]!["description"]!["content"]![0]!["type"]!.GetValue<string>() == "heading",
             "Descriptions are sent as ADF");
-        Check(epic.GetProperty("type").GetString() == "Epic" && epic.GetProperty("status").GetString() == "To Do" &&
+        Check(epic.GetProperty("type").GetString() == "Epic" && epic.GetProperty("isEpic").GetBoolean() &&
+            epic.GetProperty("status").GetString() == "To Do" &&
             epic.GetProperty("statusCategory").GetString() == "To Do" &&
             epic.GetProperty("descriptionMarkdown").GetString() == "## Scope\n\n- search\n- filters" &&
             epic.GetProperty("url").GetString() == "https://fake-site.atlassian.net/browse/SWARM-1" &&
@@ -248,7 +249,8 @@ static class JiraChecks
         // Work items default to Task; types are case-insensitive project types.
         var task = (await Call("work_item", "create", new(session, Summary: "Search features",
             InitiativeKey: epicKey, Labels: ["size:s", "kind:feature"]))).GetProperty("item");
-        Check(task.GetProperty("type").GetString() == "Task" && task.GetProperty("parent").GetProperty("key").GetString() == epicKey &&
+        Check(task.GetProperty("type").GetString() == "Task" && !task.GetProperty("isEpic").GetBoolean() &&
+            task.GetProperty("parent").GetProperty("key").GetString() == epicKey &&
             task.GetProperty("parent").GetProperty("summary").GetString() == "Agent collaboration" &&
             task.GetProperty("labels").GetArrayLength() == 2 && task.GetProperty("priority").GetString() == "Medium" &&
             task.GetProperty("assignee").GetString() == "Mia Krystof", "Work items default to Task, under their epic, with labels");
