@@ -61,13 +61,13 @@ export function Tabs({ label, tabs, value, onChange, idPrefix }: TabsProps) {
               }
             }}
             className={cn(
-              'flex items-baseline gap-1.5 py-2 text-sm transition-colors duration-[var(--duration-fast)]',
-              selected ? 'font-medium text-primary' : 'text-ink-muted hover:text-ink',
+              '-mb-px flex min-h-11 items-baseline gap-1.5 border-b-2 border-transparent py-2.5 text-sm transition-colors duration-[var(--duration-fast)] active:text-ink',
+              selected ? 'border-primary font-medium text-primary' : 'text-ink-muted hover:text-ink',
             )}
           >
             {tab.label}
             {typeof tab.count === 'number' ? (
-              <span className={cn('text-2xs', selected ? 'text-primary' : 'text-ink-muted')}>
+              <span className={cn('text-2xs tabular-nums', selected ? 'text-primary' : 'text-ink-muted')}>
                 {tab.count}
               </span>
             ) : null}

@@ -46,10 +46,7 @@ public static class AgentMessagePresentation
         Context context, Guid? requestId = null, string? status = null, int part = 1, int parts = 1,
         string? prompt = null)
     {
-        string location = context.IsThread switch { true => "Thread", false => "Channel", null => "Channel/thread" };
-        string footer = $"Agent: {Label(agent.AgentName, 80)} · Owner: {Label(context.OwnerName, 100)} ({agent.OwnerId})\n" +
-            $"Harness: {Label(agent.Harness, 40)} · Project: {Label(agent.ProjectId, 100)} · Machine: {Label(agent.MachineName, 80)} ({agent.MachineId})\n" +
-            $"Session: {agent.SessionId} · {location}: #{Label(context.ChannelName, 100)} ({channelId})";
+        string footer = Footer(agent, channelId, context);
         if (requestId is not null) footer += $"\nRequest: {requestId} · Status: {Label(status ?? "unknown", 40)}";
         if (parts > 1) footer += $" · Part {part}/{parts}";
         return new MessageProperties
@@ -64,11 +61,53 @@ public static class AgentMessagePresentation
         };
     }
 
-    public static EmbedProperties PromptReceipt(string agentName, string prompt) => new()
+    public static string Footer(AgentAttribution agent, ulong channelId, Context context)
+    {
+        string location = context.IsThread switch { true => "Thread", false => "Channel", null => "Channel/thread" };
+        return $"Agent: {Label(agent.AgentName, 80)} · Owner: {Label(context.OwnerName, 100)} ({agent.OwnerId})\n" +
+            $"Harness: {Label(agent.Harness, 40)} · Project: {Label(agent.ProjectId, 100)} · Machine: {Label(agent.MachineName, 80)} ({agent.MachineId})\n" +
+            $"Session: {agent.SessionId} · {location}: #{Label(context.ChannelName, 100)} ({channelId})";
+    }
+
+    /// <summary>One small embed per agent-to-agent request: "requester → target" and the quoted prompt.</summary>
+    public static MessageProperties AgentRequest(AgentAttribution requester, string targetName, string prompt,
+        ulong channelId, Context context) => new()
+    {
+        AllowedMentions = AllowedMentionsProperties.None,
+        // A silent message: visible in the thread, but it doesn't notify anyone.
+        Flags = MessageFlags.SuppressNotifications,
+        Embeds = [new EmbedProperties
+        {
+            Title = $"{Label(requester.AgentName, 80)} → {Label(targetName, 80)}",
+            Description = "\u201c" + Excerpt(prompt, 1000) + "\u201d",
+            Footer = new EmbedFooterProperties { Text = Footer(requester, channelId, context) }
+        }]
+    };
+
+    /// <summary>
+    /// The public receipt for a prompt. Its footer names the target session, so replying to the receipt with
+    /// <c>@swarm</c> reaches the same agent (see <see cref="SessionFromFooter"/>).
+    /// </summary>
+    public static EmbedProperties PromptReceipt(string agentName, string prompt, Guid? sessionId = null) => new()
     {
         Title = $"Request to {Label(agentName, 80)}",
-        Description = prompt
+        Description = prompt,
+        Footer = sessionId is { } id ? new EmbedFooterProperties { Text = $"Session: {id}" } : null
     };
+
+    /// <summary>
+    /// The session named by a Swarm attribution or receipt footer (<c>Session: &lt;guid&gt;</c> at a line start).
+    /// Only meaningful on messages the bot itself authored: anyone else can type the same text.
+    /// </summary>
+    public static Guid? SessionFromFooter(string? footer)
+    {
+        if (string.IsNullOrEmpty(footer)) return null;
+        foreach (var line in footer.Split('\n'))
+            if (line.StartsWith("Session: ", StringComparison.Ordinal) && line.Length >= 45 &&
+                Guid.TryParseExact(line.AsSpan(9, 36), "D", out var id))
+                return id;
+        return null;
+    }
 
     public static string ResultText(AgentEvent update)
     {

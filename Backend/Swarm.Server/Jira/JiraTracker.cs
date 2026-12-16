@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Swarm.Server.Classi;
 using Swarm.Server.Db;
+using Swarm.Server.Digest;
 using Swarm.Server.Issues;
 using Swarm.Server.Workspace;
 
@@ -14,7 +15,7 @@ public sealed record JiraParent(string Key, string? Summary, string? Type);
 public sealed record JiraItem(string Key, string Summary, string Type, string Status, string StatusCategory,
     IReadOnlyList<string> Labels, string? Priority, JiraParent? Parent, string? Assignee,
     string? Created, string? Updated, string Url, string? DescriptionMarkdown = null,
-    bool? DescriptionTruncated = null, [property: JsonIgnore] string? JiraId = null);
+    bool? DescriptionTruncated = null, bool IsEpic = false, [property: JsonIgnore] string? JiraId = null);
 
 public sealed record JiraPage(IReadOnlyList<JiraItem> Items, string? NextPageToken);
 
@@ -47,6 +48,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
                     ? await CreateAsync(project, initiative, request, ct)
                     : await UpdateAsync(project, initiative, request, ct);
                 if (threads is not null) await threads.AfterWriteAsync(projectId, item, ct);
+                await IssueTouchLog.RecordAsync(database, projectId, session.SessionId, action, item, ct);
                 return new { item };
             default: throw new WorkspaceException("unknown_workspace_operation");
         }
@@ -294,10 +296,11 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
             Url: jira.BrowseUrl(key),
             DescriptionMarkdown: description,
             DescriptionTruncated: truncated,
+            IsEpic: IsEpic(fields),
             JiraId: JiraClient.Text(issue, "id"));
     }
 
-    private static bool IsEpic(JsonElement fields)
+    internal static bool IsEpic(JsonElement fields)
     {
         if (!fields.TryGetProperty("issuetype", out var type)) return false;
         int level = type.TryGetProperty("hierarchyLevel", out var l) && l.ValueKind == JsonValueKind.Number ? l.GetInt32() : 0;

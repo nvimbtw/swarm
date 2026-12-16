@@ -44,7 +44,14 @@ public sealed record WorkerResolution(WorkerResolutionStatus Status, WorkerScope
         : "";
 }
 
-/// <summary>Stores and resolves the per-user default sessions behind <c>/work</c>.</summary>
+/// <summary>
+/// One row of <c>/workers</c>. <see cref="Visible"/> is false for a default that points at a session the viewer
+/// could not prompt; such rows carry no session details and are not shown.
+/// </summary>
+public sealed record WorkerListing(string UserId, WorkerScope Scope, bool Visible, string? SessionName = null,
+    string? Model = null, string? MachineName = null, string? Harness = null, bool Online = false);
+
+/// <summary>Stores and resolves the per-user default sessions behind <c>@swarm</c> mentions.</summary>
 public sealed class WorkerDefaults(WorkerDefaultRepository data, SessionRegistry registry)
 {
     public Task SetAsync(string userId, ulong channelId, WorkerScope scope, Guid sessionId, CancellationToken ct = default) =>
@@ -70,6 +77,30 @@ public sealed class WorkerDefaults(WorkerDefaultRepository data, SessionRegistry
         if (access.Allowed) return new(WorkerResolutionStatus.Ready, scope, access.Session!.Name, access.Session);
         return new(registry.IsRegistered(entry.SessionId) ? WorkerResolutionStatus.NotAllowed : WorkerResolutionStatus.Offline,
             scope, entry.SessionName, Access: access);
+    }
+
+    /// <summary>
+    /// Who has which default in this channel/thread, plus the viewer's own personal default. A row is visible when
+    /// it is the viewer's own default or the viewer could prompt its session (the same Solo/Swarm rule as
+    /// <c>/agent</c>, applied to the stored session while it is offline); other rows are returned without details.
+    /// </summary>
+    public async Task<IReadOnlyList<WorkerListing>> ListAsync(string viewerId, ulong channelId, CancellationToken ct = default)
+    {
+        var listings = new List<WorkerListing>();
+        foreach (var row in await data.ListChannelAsync(channelId.ToString(), viewerId, ct))
+        {
+            var scope = row.ChannelId is null ? WorkerScope.Everywhere : WorkerScope.Here;
+            var live = registry.Find(row.SessionId);
+            var session = live ?? new RegisteredSession(row.SessionId, Guid.Empty,
+                new(row.OwnerId, row.MachineKey, row.MachineName), row.SessionName, row.ProjectId, row.Harness,
+                row.Mode, default, row.Control);
+            bool visible = row.UserId == viewerId || await registry.CouldPromptAsync(viewerId, session, ct);
+            listings.Add(visible
+                ? new(row.UserId, scope, true, session.Name, session.Model, session.Identity.MachineName,
+                    session.Harness, live is not null)
+                : new(row.UserId, scope, false));
+        }
+        return listings;
     }
 
     /// <summary>"online", "offline" or "not available to you" for <c>/setup-worker show</c>.</summary>

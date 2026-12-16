@@ -96,3 +96,5 @@ Rules:
 - **The Admin page keeps fixture session counts.** It is a labelled design preview ("This
   workspace uses demo data"), and its sessions are agent sessions, a different quantity. The
   shell's "live" wording separates the two.
+- **The Work page reads mapped Jira issues through the backend.** It keeps Jira's own issue
+  statuses and links each summary to its source; it does not present fixture states as live data.

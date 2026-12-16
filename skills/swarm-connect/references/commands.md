@@ -19,6 +19,8 @@ If `swarm` is unavailable, resolve this skill's source path to the Swarm checkou
 
 Codex, Claude Code and T3 Code default to control. Use the current harness identity from `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`, in that order. The Swarm session ID is derived from that conversation ID (plus machine, Discord owner and backend), so reconnecting the same conversation, even after a connector restart, keeps its Swarm ID. No directory or title can identify a conversation.
 
+Discord `/spawn` starts a new T3 or Codex conversation on the owner's machine through this service and registers it like `connect`. It reuses the T3 CLI and Codex socket of the last successful attachment (remembered in `harnesses.json` under the connector home), so connect one T3 thread first if `swarm serve` lacks `T3CODE_CLI_PATH`. See [/spawn](../../../Client/README.md#start-a-new-conversation-with-spawn).
+
 `--registration-only` explicitly requests metadata without Discord delivery. A custom Codex daemon uses `--codex-socket /absolute/control.sock`. A T3 installation can specify its CLI and data directory through `T3CODE_CLI_PATH` and `T3CODE_HOME`. See [harness setup](../../../Client/README.md#connect-an-existing-conversation).
 
 | State | Interpretation |

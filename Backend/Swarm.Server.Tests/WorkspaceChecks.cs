@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Swarm.Server.Classi;
@@ -80,8 +81,8 @@ static class WorkspaceChecks
             "Schema upgrade preserves existing sessions");
         Check(await Scalar("SELECT COUNT(*) FROM WorkRequest WHERE ID='legacy-request';") == 1,
             "Schema upgrade preserves existing request history");
-        Check(await Scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';") == 18,
-            "All seventeen diagram tables and MachineCredential exist");
+        Check(await Scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';") == 20,
+            "All nineteen diagram tables and MachineCredential exist");
         Check(await Scalar("SELECT COUNT(*) FROM pragma_table_info('DocumentRevision') WHERE name='PublishClaimedAt';") == 1,
             "Existing databases receive the document publishing claim column");
         var doc = (await Call("document", "create", new(sessionId, Title: "Design", Markdown: "First revision"))).GetProperty("item");
@@ -123,6 +124,12 @@ static class WorkspaceChecks
             claimTime, staleBefore, default), "Stale publisher claims can be recovered after a process interruption");
         await WorkspaceDiscordPublisher.ReleaseRevisionClaimAsync(claimConnectionOne, documentId, 2,
             claimTime, default);
+        var retryPublisher = new RecordingPublisher();
+        await new DocumentPublishRetryWorker(database, retryPublisher,
+            NullLogger<DocumentPublishRetryWorker>.Instance).RetryAllAsync(default);
+        long documentProject = await Scalar($"SELECT ProjectID FROM Document WHERE ID={documentId};");
+        Check(retryPublisher.Projects.SequenceEqual([documentProject]),
+            "The retry worker republishes pending revisions without waiting for another document write");
         await Reject("version_conflict_read_again", () => Call("document", "update", new(sessionId, Id: documentId, Markdown: "stale", ExpectedVersion: 1)));
         Check(await Scalar("SELECT COUNT(*) FROM DocumentRevision;") == 2, "Failed edits do not insert a revision");
 
@@ -194,4 +201,16 @@ static class WorkspaceChecks
         await seed.ExecuteNonQueryAsync();
     }
 
+}
+
+sealed class RecordingPublisher : IWorkspaceDiscordPublisher
+{
+    public List<long> Projects { get; } = new();
+    public Task AfterDocumentWriteAsync(long projectId, string action, long documentId, string title,
+        CancellationToken ct) => Task.CompletedTask;
+    public Task PublishPendingDocumentsAsync(long projectId, CancellationToken ct)
+    {
+        Projects.Add(projectId);
+        return Task.CompletedTask;
+    }
 }

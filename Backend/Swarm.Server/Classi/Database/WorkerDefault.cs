@@ -1,7 +1,7 @@
 namespace Swarm.Server.Classi;
 
 /// <summary>
-/// A user's default session for <c>/work</c>: one per channel or thread (a thread ID is its own channel ID)
+/// A user's default session for <c>@swarm</c> mentions: one per channel or thread (a thread ID is its own channel ID)
 /// and one personal default (<see cref="DiscordChannelID"/> NULL) that applies everywhere else.
 /// </summary>
 public class WorkerDefault

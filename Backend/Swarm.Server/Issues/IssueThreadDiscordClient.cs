@@ -40,6 +40,18 @@ public sealed class IssueThreadDiscordClient(RestClient rest) : IIssueThreadDisc
         return forum.Id;
     }
 
+    public async Task<ulong> CreateTextChannelAsync(ulong guildId, ulong categoryId, string name, CancellationToken ct)
+    {
+        var channel = await rest.CreateGuildChannelAsync(guildId,
+            new GuildChannelProperties(name, ChannelType.TextGuildChannel)
+            {
+                ParentId = categoryId,
+                Topic = "Agent activity from Swarm: agent-to-agent requests, overlap warnings and the daily digest."
+            },
+            cancellationToken: ct);
+        return channel.Id;
+    }
+
     public async Task<IReadOnlyList<ForumTag>> GetForumTagsAsync(ulong forumId, CancellationToken ct) =>
         await rest.GetChannelAsync(forumId, cancellationToken: ct) is ForumGuildChannel forum
             ? forum.AvailableTags.Select(tag => new ForumTag(tag.Id, tag.Name)).ToList()

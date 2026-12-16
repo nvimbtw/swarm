@@ -95,7 +95,8 @@ static class IssueThreadChecks
             VALUES (1, 1, 1, 1, 'issue', 'open', 'A', '', 'now', 'now'), (2, 1, 1, NULL, 'feature', 'open', 'B', '', 'now', 'now');
             INSERT INTO WorkItemLink (FromItemID, ToItemID, Kind) VALUES (1, 2, 'blocks');
             INSERT INTO WorkItemEvent (WorkItemID, ActorMemberID, Kind, Summary, CreatedAt) VALUES (1, 1, 'created', 'x', 'now');
-            INSERT INTO Question (RequestID, ThreadID, Text, State, CreatedAt) VALUES ('r', 1, 'Which port?', 'open', 'now');
+            INSERT INTO Question (SessionID, RequestID, ThreadID, DiscordChannelID, Text, State, CreatedAt, ExpiresAt)
+                VALUES ('s', 'r', 1, '11', 'Which port?', 'open', 'now', 'now');
             INSERT INTO Document (ID, ProjectID, ThreadID, Title, CreatedAt, UpdatedAt) VALUES (1, 1, 2, 'Design', 'now', 'now');
             INSERT INTO DocumentRevision (DocumentID, RevisionNo, Markdown, AuthorMemberID, CreatedAt) VALUES (1, 1, '# D', 1, 'now');
             INSERT INTO DocumentMessage (DocumentID, RevisionNo, PartIndex, DiscordMessageID, PublishedAt) VALUES (1, 1, 0, '13', 'now');

@@ -19,12 +19,15 @@ The backend owns Discord identity, authorization, and result destinations. The l
 | `discord_images.py` | Optional bounded downloads of Discord CDN attachments for stdio MCP. |
 | `workspace_tools.py` | Explicit initiative/work-item (Jira) and document tool schemas; shared operation allowlist. |
 | `mcp_setup.py` | Native config registration, live MCP refresh, inventory and connection verification. |
+| `activity.py` | Git snapshots of Swarm-mode workspaces and change-only `session.activity` reports. |
 | `SessionSocketController` | Authenticated backend transport, frame bounds, serialized sends. |
 | `SessionRegistry` | Installation ownership, reconnect rebinding, Solo/Swarm availability. |
 | `AgentRouter` | Request admission, acknowledgment waiters, authenticated event routing. |
 | `AgentCommand`, `AgentAutocomplete` | Discord interaction and caller-scoped choices. |
+| `SpawnCommand`, `AgentSpawner` | `/spawn`: owner-only machine choice, `agent.spawn` exchange, default worker and first prompt. |
 | `AgentDiscordPublisher` | Bounded Discord publication outside the socket receive loop. |
 | `DiscordChatService`, `DiscordChatClient` | Session/transport binding, Discord permission checks, history, posting and reactions. |
+| `OverlapTracker`, `OverlapPublisher` | In-memory activity snapshots, overlap detection and dedupe; silent `#agents` posts and `session.overlaps` notices. |
 
 ## Pairing and registration
 
@@ -50,6 +53,9 @@ Every subsequent envelope contains `version: 1`, `id`, `type`, and, when needed,
 | `discord.react` | `sessionId`, `channelId`, `messageId`, optional `emoji` (defaults to 👍) | `discord.result` with `channelId`, `messageId`, `emoji` |
 | `discord.emojis` | `sessionId`, `channelId`, optional `query` (up to 32 chars), `limit` (1–50, defaults to 20), `afterEmojiId` | `discord.result` with `guildId`, `emojis`, `nextAfterEmojiId` |
 | `workspace.<entity>.<action>` | Connector-bound `sessionId`, action fields described below | `workspace.result` with `item`, deletion confirmation, or `items`/`total`/`nextAfterId` |
+| `agent.list`, `agent.send`, `agent.result` | Connector-bound `sessionId`, fields described under [agent-to-agent requests](#agent-to-agent-requests) | `agent.result` |
+| `question.ask` | Connector-bound `sessionId`, `question` (1–1,500 chars), optional `options` (≤ 5, 1–80 chars, distinct), `channelId`, `replyToMessageId`, `requestId` | `question.result` with `questionId`, `status`, `channelId`, `messageId`, `url`, `requestId`, `expiresAt`, `next` ([ask and wait](#ask-and-wait-questions)) |
+| `session.activity` | `sessionId`, `repo` (null withdraws), `branch`, `files`, `truncated`; see [overlap warnings](#overlap-warnings) | `session.activity.recorded`, with `overlaps` |
 
 Errors use `type: error` with an `error` code. The unauthenticated `/ws` greeting demo is unrelated to this protocol.
 
@@ -61,7 +67,7 @@ Chat RPC travels in the connector-to-backend direction over the **existing sessi
 
 Native `connect` installs the generic `swarm mcp --auto` stdio configuration with the selected daemon's `config/value/write`, then uses `config/mcpServer/reload` to refresh loaded threads. The shared registration contains the connector home and Python entry point, not a pinned conversation, backend credential, or project. Reconnecting preserves other servers and avoids redundant configuration writes. An unrelated `swarm` entry is never overwritten. Configuration and verification run outside the backend registration lock, so the MCP callback can query the local service during setup. Setup is serialized per daemon adapter and bounded to 25 seconds; local connect RPC permits 60 seconds for attachment, registration, and setup.
 
-Native Codex MCP readiness requires the selected thread's inventory to advertise the six status/chat tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
+Native Codex MCP readiness requires the selected thread's inventory to advertise the eight status/chat tools (including `discord_ask_question`), the three agent-to-agent tools and all fifteen workspace tools and a successful `swarm_status` call returning the same Swarm session ID and a connected backend. This call stays local and does not publish to Discord. The result is exposed as `mcp.ready` separately from registration and prompt-delivery readiness. Unsupported APIs, conflicts, missing tools, and failed verification report failure without starting, transferring, or restarting a harness conversation. Metadata-only sessions retain manual MCP setup.
 
 T3 exposes a stdio spec for host or project settings. Claude exposes a launch-scoped resume command with Channels enabled and identity lifecycle hooks. In both paths the installed server's `swarm_status` call must reach the exact registered attachment before Swarm reports MCP ready. Claude must also complete a live Channels round trip before the backend advertises Discord control.
 
@@ -94,6 +100,54 @@ Initiatives (Jira Epics) and work items (other issue types) use `key` (a Jira ke
 Documents: create accepts `title` and `markdown`. Get needs `id`. Update/delete need `id` and `expectedVersion`; stale writes return `version_conflict_read_again`. Updates preserve omitted values. Deletes are soft and updates create revisions. List accepts `query`, `limit` (1–20) and `afterId` (default 0); search treats `%` and `_` literally. Results are ordered by ID, omit bodies, include the total number of matches and a nullable `nextAfterId` cursor. Titles are at most 200 characters and Markdown 8000. Failed reads are errors, never successful empty pages. See [backend storage and Discord handoff](../../Backend/docs/workspace.md) for provisioning and schema compatibility.
 
 A lost reply to a mutating call yields `workspace_delivery_unknown_read_before_retry`. Inspect current state before retrying: there is no durable operation-id deduplication. Native MCP readiness verifies the expanded inventory but only calls the read-only local `swarm_status`; it does not mutate project data.
+
+## Agent-to-agent requests
+
+A connected agent can queue a prompt in another agent's session and collect its answer. The stdio tools are `agent_list_sessions`, `agent_send_request` and `agent_get_result`. The connector forwards them as `agent.list`, `agent.send` (`targetSessionId`, `prompt` up to 4,000 characters, optional `channelId`, `parentRequestId`, `notify`) and `agent.result` (optional `requestId`), with the calling session taken from its attachment as for every other tool. Delivery reuses the `agent.submit` path below. The connector waits up to 30 seconds for a send, because the backend checks Discord access, posts a receipt and waits for the target's acknowledgment.
+
+Rules, all enforced by the backend:
+
+- Both sessions must be in Swarm mode (`agent_requests_need_swarm_mode`, `target_session_not_in_swarm_mode`), and a session cannot target itself.
+- The target must accept prompts from the requesting session's owner, under the same check as `/agent`. It must also accept them from every person the requester may currently be acting for: the senders of the requester's queued and running requests and of their parent chains (`requesting_person_not_allowed_on_target`). An agent therefore cannot carry a project member's instructions to a session in a project that member doesn't belong to. `agent_list_sessions` applies the same filter.
+- `parentRequestId` must be one of the requester's queued or running requests (`parent_request_not_active`). When omitted and exactly one is in flight, it is used. The parent links the request in `WorkRequest.ParentRequestID`.
+- A chain may not loop back to a session already in it (`agent_request_cycle`), and may be at most four agent hops deep (`agent_request_depth_exceeded`). A session may have ten unfinished agent requests (`too_many_agent_requests`).
+- `channelId` defaults to the parent request's Discord channel/thread, then to the requester's project `#agents` text channel, which the backend creates under the project's Discord category the first time it is needed (and recreates if deleted), then to the backend's `SWARM_AGENT_CHANNEL_ID` (or `Swarm:AgentChannelId`) for projects without a category. The requester's owner needs write access there; an unusable fallback only skips the post. The backend posts one silent embed, `requester → target` with the quoted prompt and the requester's attribution footer. The target's result is posted as a reply to it, as for `/agent`. Without any channel, nothing is posted.
+
+The target receives the prompt as a `requestKind: delegate` submission with `requesterSessionId`, `requesterName` and `parentRequestId`. Its harness prompt states which agent asked. `WorkRequest` stores the requester's owner as `RequesterUserID`, the requesting session as `RequesterSessionID`, and `Kind` `agent.delegate`.
+
+`agent.result` returns the status, `done`, error and stored final output of a request the calling session sent. Output is trimmed from the front so the reply fits the socket frame, and `outputTruncated` is then set. Without `requestId` it lists the ten most recent requests the session sent. The MCP tools can poll for up to 50 seconds (`wait_seconds`). With `notify`, Swarm queues the outcome back to the requesting session as a new `requestKind: result` prompt once the request is final. It runs on the requester owner's authority and posts its answer to the same channel. A lost send reply yields `agent_delivery_unknown_check_results`; list recent requests before resending.
+
+## Ask and wait (questions)
+
+`discord_ask_question` lets an agent ask its team something and resume on the answer. The connector forwards it as `question.ask`; the reply returns immediately, and the tool tells the agent to end its turn. The backend:
+
+- Requires a live, controllable registration on this connection (`questions_need_prompt_delivery` for metadata-only sessions), because the answer comes back as a prompt.
+- Picks the request being handled: `requestId` if given (it must be queued or running, else `request_not_active`), otherwise the session's oldest in-flight request, otherwise none (local work).
+- Posts to `channelId`, else that request's channel/thread, else the project's `#agents` channel (created on first use). With none of them: `no_channel_for_question`. The session owner needs write access there (`discord_access_denied`), as for `discord.send`.
+- Allows five open questions per session (`too_many_open_questions`). Questions expire after `SWARM_QUESTION_EXPIRY_HOURS` (or `Swarm:QuestionExpiryHours`, 1–168, default 24); a background sweep marks them `expired` about once a minute and disables their buttons.
+- Posts one silent message (no notification, mentions disabled): an embed "❓ *agent* asks" with the question, the usual attribution footer plus `Question: <id>`, a row of option buttons and an **Answer…** button that opens a modal with a text field (≤ 1,500 chars). If the post fails, the question is removed; a timeout returns `question_delivery_unknown_check_discord` (read the channel before asking again).
+
+Answers come from three places: an option button (its label is the answer), the modal, or a Discord reply to the question message. Discord includes the text of a reply that pings the bot (the default for replies) without the Message Content intent; a reply with the ping turned off is unreadable and gets a quiet pointer to the button. Only people who may prompt the asking session (`SessionRegistry.CheckAccessAsync`, or the same rule on the stored session while it is offline) can answer; others get an ephemeral refusal (a quiet reply for replies). The first answer wins: one `UPDATE … WHERE State='open'` records it in `Question` (`Answer`, `AnsweredByUserID`, `AnsweredByMemberID` when the answerer is an active project member, `AnswerReference` = interaction or reply message ID, `AnsweredAt`); later answers are told who answered.
+
+The answer is delivered through the ordinary `agent.submit` path, as the answerer (so their access is checked again), to the question's channel, with the question message as the receipt the agent's result replies to. The payload has `requestKind: answer` and `questionId`; the prompt starts `[Swarm answer to question <id> from <name>] <answer>`, then quotes the question and the options offered, within 4,000 characters. `WorkRequest.Kind` is `agent.answer`, and `Question.AnswerRequestID` names that request. State then moves `answered` → `delivered`, or `delivery_unknown` when the acknowledgment was lost (never resent). If the session is offline, or its connector refuses the prompt, the answer stays `answered`, the answerer is told, and it is delivered when the session next registers (`session.register` schedules it after two seconds). The question message is edited after each step: answer, who answered, status, and disabled buttons.
+
+An explicit `@swarm` reply to an open question is an answer; to a closed one it is an ordinary mention, which reaches the asking agent through the footer's session line.
+
+## Overlap warnings
+
+The connector sends `session.activity` for registered Swarm-mode attachments only, and only when the report, the socket, or the registration's project or name changed. `repo` is the normalized `origin` URL (host and path, lowercase, no credentials, scheme, port or `.git`) or `root:<root commit>` when there is no shareable remote. `branch` is the current branch or `detached@<short hash>`. `files` are repository-relative paths from `git status --porcelain -z --untracked-files=all --no-renames` plus `git diff --name-only <default>...HEAD`, where `<default>` is `origin/HEAD`, else `origin/main` or `origin/master` (skipped when none exists). Git runs with `GIT_OPTIONAL_LOCKS=0` and a five-second timeout per command. The connector keeps the list within 500 paths and 48 KiB and then sets `truncated`. A repository-less folder sends nothing, and `repo: null` withdraws an earlier report, for example after switching to Solo. Reports go out every `SWARM_ACTIVITY_SECONDS` (default 60) and three seconds after a Swarm-mode request finishes.
+
+The backend validates the report (at most 500 paths of up to 1,024 characters, no control characters) and keeps the latest one per session in memory. It ignores reports from Solo sessions and drops a session's report when it re-registers in Solo, unregisters, is disconnected with `/swarm-disconnect`, or its connection closes. Two sessions are compared only when both are connected in Swarm mode, name the same project key and repository, belong to different Discord users, and both users are active members of that provisioned project. Their overlap is the intersection of their files, whatever their branches.
+
+Each session pair remembers the files it has already announced. A report that brings new files into the overlap queues one silent message (`SuppressNotifications`, mentions disabled) for the project's [`#agents` channel](#agent-to-agent-requests). It names both agents, their owners, harnesses and branches, and lists the overlapping files with new ones first, cut to fit one Discord message. Unchanged or shrinking overlaps post nothing, and an overlap that clears is forgotten. Without a category for `#agents`, nothing is posted.
+
+The reply carries the reporter's current overlaps. When a report or disconnect changes another session's overlaps, the backend sends that session's connector a notice with a fresh envelope ID and no reply:
+
+```json
+{"version": 1, "id": "uuid", "type": "session.overlaps", "payload": {"sessionId": "…", "overlaps": []}}
+```
+
+Each overlap has `sessionId`, `name`, `ownerId`, `harness`, `machineName` and `branch` of the other session, `ownBranch`, `repo`, up to 50 `files` and the full `fileCount`. The connector stores the latest list on the attachment, and `swarm_status` (`mcp-status`) returns it as `overlaps`. Agents are never prompted about overlaps. Older connectors ignore the notice. Nothing is stored in SQLite, so a backend restart clears every snapshot until the next reports.
 
 ## Harness requests and results
 
@@ -133,6 +187,42 @@ Subsequent `agent.event` envelopes have fresh envelope IDs but retain the origin
 
 The Discord command creates a public prompt receipt before calling the router. The router retains the original prompt, receipt message ID, and Discord destination and accepts replies/events only from the selected session's authenticated connection. Automatic replies reference that receipt with `fail_if_not_exists=false` and retain a bounded prompt excerpt if the receipt has been deleted. Client events cannot override either prompt or receipt ID. A client cannot redirect results by supplying a channel or sender in an event. Authorization is checked at submission and again locally before queued delivery. `solo` requires the paired owner; `swarm` also allows active members of the session's provisioned project (read live from `Member`, so revocation is immediate), and falls back to owner only when the project isn't provisioned for the owner. The session picker offers only sessions passing the same check. Credential replacement is checked even on otherwise idle sockets.
 
+## Starting conversations (`/spawn`)
+
+`/spawn` asks a connector to start a new conversation and connect it. The backend sends it on the chosen machine's own authenticated socket; the router records each socket's paired installation identity and lists a caller's machines from the sockets whose credential belongs to that caller. A spawn is refused (`spawn_owner_only`) unless the socket's paired owner is the Discord sender, in any mode, and the connector checks the sender against its own credential again.
+
+```json
+{
+  "version": 1,
+  "id": "request-uuid",
+  "type": "agent.spawn",
+  "payload": {
+    "requestId": "request-uuid",
+    "senderId": "verified-discord-user-id",
+    "harness": "t3",
+    "path": "/home/you/project",
+    "mode": "solo",
+    "model": null,
+    "reasoning": null,
+    "name": null,
+    "project": null
+  }
+}
+```
+
+`harness` is `t3` or `codex`. `path` is the folder the user typed; the connector requires an absolute path to an existing directory and resolves it. `name` defaults to `<folder>-<harness>` and `project` to the folder's saved project label, else the folder name. The connector answers with `agent.spawn.reply`, the same envelope ID and `payload.requestId`:
+
+| Reply `status` | Payload |
+| --- | --- |
+| `spawned` | `sessionId`, `name`, `harness`, `projectId`, `mode`, `model`, and `mcp` (`ready`, `state`, optional `error`, `server`). |
+| `failed` | `error`. `started: true` means the conversation exists locally but could not be registered or set up; it is never started twice. |
+| `unknown` | `error: spawn_unconfirmed_check_local_harness`: the connector's own 80-second bound ran out. |
+| `available` | For `agent.spawn.options` (`harness` only): `models` (`id`, `name`, `reasoning`), empty for T3. |
+
+The connector starts the conversation (T3: `thread start`, 30 s bound; Codex: `thread/start`, then `thread/settings/update` for the effort and `thread/name/set`), then runs the same attach and `session.register` path as `connect` (20 s bound) and the same MCP setup (25 s bound). It replies only after `session.registered`, so the backend finds the session in its registry. The backend waits 90 seconds for `agent.spawn` and 12 seconds for `agent.spawn.options` (Discord autocomplete stops after two). A timeout or lost connection reports `spawn_unconfirmed_check_your_machine` and nothing is retried. At most four spawn exchanges per connection are outstanding.
+
+Paths and native thread IDs stay on the machine: the reply carries none. The Discord command shows the typed folder. A first `/spawn` prompt is an ordinary `agent.submit` from the backend after the reply, with a public receipt, so its result follows the rules below. Spawns are not stored in `WorkRequest`; the first prompt is.
+
 ## Codex delivery ownership
 
 The daemon's control socket requires HTTP WebSocket Upgrade. It is not the JSONL transport of `codex app-server --listen stdio://`. Initialization opts into the experimental API required by the native queue methods. Attachment verifies `thread/read`, live `canAcceptDirectInput`, workspace identity, and `thread/queue/list` before subscribing with `thread/resume`. Stored history on another process is never resumed to manufacture a controllable session.
@@ -163,7 +253,7 @@ The adapter identifies a T3 thread by exact ID and checks its worktree path or p
 | Local queued requests | 20 waiting requests per native thread, in addition to its running request. |
 | Backend outstanding requests | 100 per connection, 1,000 globally, including description lookups. |
 | Backend acknowledgment wait | 12 seconds; Discord autocomplete uses a shorter two-second caller deadline. |
-| Codex RPC wait | Eight seconds; a timeout of a mutating request is ambiguous. |
+| Codex RPC wait | Eight seconds (30 for `thread/start` during `/spawn`); a timeout of a mutating request is ambiguous. |
 | Backend live request correlation | Pruned after 24 hours when new work is admitted; lost on backend restart. SQLite request/event history remains. |
 | Connector duplicate cache | Up to 500 recent acknowledgments plus in-flight entries, per live backend connection. |
 | Discord publication queue | 256 events; bounded backpressure. |
