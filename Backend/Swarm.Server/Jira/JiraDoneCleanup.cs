@@ -4,17 +4,25 @@ using Swarm.Server.Workspace;
 
 namespace Swarm.Server.Jira;
 
-/// <summary>`Jira:DoneRetentionDays` (appsettings) wins; otherwise JIRA_DONE_RETENTION_DAYS; default 30.</summary>
+/// <summary>
+/// `Jira:DoneRetentionDays` (appsettings) wins; otherwise JIRA_DONE_RETENTION_DAYS. The cleanup permanently
+/// deletes issues, so it is off unless one of them is set to a whole number of days (1–36500).
+/// </summary>
 public sealed record JiraDoneCleanupOptions(int RetentionDays)
 {
-    public const int DefaultRetentionDays = 30;
     public const int MaxRetentionDays = 36500;
+    public static readonly JiraDoneCleanupOptions Disabled = new(0);
+
+    public bool Enabled => RetentionDays is > 0 and <= MaxRetentionDays;
+
+    /// <summary>The raw configured value, kept so an unusable setting can be reported at startup.</summary>
+    public string? Configured { get; init; }
 
     public static JiraDoneCleanupOptions From(IConfiguration configuration)
     {
         string? raw = configuration["Jira:DoneRetentionDays"] ?? configuration["JIRA_DONE_RETENTION_DAYS"];
-        return new(int.TryParse(raw, out int days) && days is > 0 and <= MaxRetentionDays
-            ? days : DefaultRetentionDays);
+        int days = int.TryParse(raw, out int parsed) && parsed is > 0 and <= MaxRetentionDays ? parsed : 0;
+        return new(days) { Configured = string.IsNullOrWhiteSpace(raw) ? null : raw };
     }
 }
 
@@ -22,7 +30,7 @@ public sealed record JiraDoneCleanupResult(int Deleted, int Failed);
 
 /// <summary>
 /// Permanently deletes Jira issues in mapped projects that have been in the Done status category,
-/// untouched, for the retention period. Subtasks are not force-deleted with their parent; they are
+/// untouched, for the retention period. Does nothing unless a retention period is configured. Subtasks are not force-deleted with their parent; they are
 /// removed individually once they are Done and old enough.
 /// </summary>
 public sealed class JiraDoneCleanupService(DatabaseService database, JiraClient jira,
@@ -33,7 +41,7 @@ public sealed class JiraDoneCleanupService(DatabaseService database, JiraClient 
 
     public async Task<JiraDoneCleanupResult> RunAsync(CancellationToken ct)
     {
-        if (!jira.IsConfigured) return new(0, 0);
+        if (!options.Enabled || !jira.IsConfigured) return new(0, 0);
         await gate.WaitAsync(ct);
         try { return await RunCoreAsync(ct); }
         finally { gate.Release(); }
@@ -110,13 +118,22 @@ public sealed class JiraDoneCleanupService(DatabaseService database, JiraClient 
     }
 }
 
-public sealed class JiraDoneCleanupWorker(JiraDoneCleanupService cleanup,
+public sealed class JiraDoneCleanupWorker(JiraDoneCleanupService cleanup, JiraDoneCleanupOptions options,
     ILogger<JiraDoneCleanupWorker> logger) : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromHours(24);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (!options.Enabled)
+        {
+            if (options.Configured is not null)
+                logger.LogWarning("Jira done-issue cleanup is off: retention '{Value}' is not a number of days " +
+                    "between 1 and {Max}.", options.Configured, JiraDoneCleanupOptions.MaxRetentionDays);
+            return;
+        }
+        logger.LogInformation("Jira done-issue cleanup is on: Done issues untouched for {Days} days are deleted daily.",
+            options.RetentionDays);
         while (!stoppingToken.IsCancellationRequested)
         {
             try

@@ -16,10 +16,11 @@ static class DoneCleanupChecks
     public static async Task RunAsync()
     {
         var defaultOptions = JiraDoneCleanupOptions.From(new ConfigurationBuilder().Build());
-        Check(defaultOptions.RetentionDays == 30, "Done cleanup defaults to 30 days");
+        Check(!defaultOptions.Enabled, "Done cleanup is off unless a retention period is configured");
         var envOptions = JiraDoneCleanupOptions.From(new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["JIRA_DONE_RETENTION_DAYS"] = "7" }).Build());
-        Check(envOptions.RetentionDays == 7, "JIRA_DONE_RETENTION_DAYS configures the retention period");
+        Check(envOptions.Enabled && envOptions.RetentionDays == 7,
+            "JIRA_DONE_RETENTION_DAYS turns cleanup on with that retention period");
         var appOptions = JiraDoneCleanupOptions.From(new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?>
             {
@@ -28,10 +29,10 @@ static class DoneCleanupChecks
         Check(appOptions.RetentionDays == 14, "Jira:DoneRetentionDays wins over the environment variable");
         var invalidOptions = JiraDoneCleanupOptions.From(new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["JIRA_DONE_RETENTION_DAYS"] = "0" }).Build());
-        Check(invalidOptions.RetentionDays == 30, "Non-positive retention falls back to 30 days");
+        Check(!invalidOptions.Enabled && invalidOptions.Configured == "0", "Non-positive retention leaves cleanup off");
         var hugeOptions = JiraDoneCleanupOptions.From(new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["JIRA_DONE_RETENTION_DAYS"] = "999999999" }).Build());
-        Check(hugeOptions.RetentionDays == 30, "Out-of-range retention falls back to 30 days");
+        Check(!hugeOptions.Enabled, "Out-of-range retention leaves cleanup off");
 
         await CleanupAsync();
         Console.WriteLine("Jira Done issue cleanup checks passed.");
@@ -60,6 +61,10 @@ static class DoneCleanupChecks
         int initialCount = fake.IssueCount;
 
         var client = fake.Client();
+        var disabled = new JiraDoneCleanupService(database, client, JiraDoneCleanupOptions.Disabled, clock,
+            NullLogger<JiraDoneCleanupService>.Instance);
+        Check(await disabled.RunAsync(default) == new JiraDoneCleanupResult(0, 0) && fake.Requests.IsEmpty,
+            "Without a retention period the cleanup makes no Jira requests");
         var service = new JiraDoneCleanupService(database, client, new JiraDoneCleanupOptions(30), clock,
             NullLogger<JiraDoneCleanupService>.Instance);
 
