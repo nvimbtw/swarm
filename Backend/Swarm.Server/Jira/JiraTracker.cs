@@ -15,7 +15,8 @@ public sealed record JiraParent(string Key, string? Summary, string? Type);
 public sealed record JiraItem(string Key, string Summary, string Type, string Status, string StatusCategory,
     IReadOnlyList<string> Labels, string? Priority, JiraParent? Parent, string? Assignee,
     string? Created, string? Updated, string Url, string? DescriptionMarkdown = null,
-    bool? DescriptionTruncated = null, bool IsEpic = false, [property: JsonIgnore] string? JiraId = null);
+    bool? DescriptionTruncated = null, bool IsEpic = false, [property: JsonIgnore] string? JiraId = null,
+    [property: JsonIgnore] string? UnabridgedDescription = null);
 
 public sealed record JiraPage(IReadOnlyList<JiraItem> Items, string? NextPageToken);
 
@@ -23,7 +24,7 @@ public sealed record JiraPage(IReadOnlyList<JiraItem> Items, string? NextPageTok
 /// Maps the initiative/work-item tools onto the Swarm project's Jira project: initiatives are Epics,
 /// work items are any other issue type (default Task), statuses are the project's workflow statuses.
 /// Access is the same as for documents: the session's owner must be an active project member.
-/// After every successful write the issue's Discord embed (if it has a thread) is refreshed; a Discord
+/// A create opens a Discord thread and an update refreshes the linked embed. A Discord
 /// failure there is logged by <see cref="IssueThreadService"/> and never fails the Jira write.
 /// </summary>
 public sealed partial class JiraTracker(DatabaseService database, JiraClient jira, IssueThreadService? threads = null)
@@ -47,7 +48,7 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
                 var item = action == "create"
                     ? await CreateAsync(project, initiative, request, ct)
                     : await UpdateAsync(project, initiative, request, ct);
-                if (threads is not null) await threads.AfterWriteAsync(projectId, item, ct);
+                if (threads is not null) await threads.AfterWriteAsync(projectId, item, action == "create", ct);
                 await IssueTouchLog.RecordAsync(database, projectId, session.SessionId, action, item, ct);
                 return new { item };
             default: throw new WorkspaceException("unknown_workspace_operation");
@@ -58,9 +59,9 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
         CancellationToken ct)
     {
         if (threads is null) throw new WorkspaceException("discord_unavailable");
-        var item = ToItem(jira, await RequireIssueAsync(project, initiative, key, ct), full: false);
+        var item = await GetAsync(project, initiative, key, ct);
         var thread = await threads.EnsureForumPostAsync(projectId, item, ct);
-        return new { item, thread };
+        return new { item = item with { DescriptionMarkdown = null, DescriptionTruncated = null }, thread };
     }
 
     private async Task<(long Id, string JiraProject)> ResolveProjectAsync(RegisteredSession session, CancellationToken ct)
@@ -276,7 +277,6 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
         {
             description = fields.TryGetProperty("description", out var adf) ? AdfMarkdown.ToMarkdown(adf) : "";
             truncated = description.Length > MaxDescription;
-            if (truncated == true) description = description[..MaxDescription];
         }
         var status = fields.TryGetProperty("status", out var s) ? s : default;
         var category = status.ValueKind == JsonValueKind.Object && status.TryGetProperty("statusCategory", out var c) ? c : default;
@@ -294,7 +294,8 @@ public sealed partial class JiraTracker(DatabaseService database, JiraClient jir
             Created: JiraClient.Text(fields, "created"),
             Updated: JiraClient.Text(fields, "updated"),
             Url: jira.BrowseUrl(key),
-            DescriptionMarkdown: description,
+            DescriptionMarkdown: truncated == true ? description![..MaxDescription] : description,
+            UnabridgedDescription: truncated == true ? description : null,
             DescriptionTruncated: truncated,
             IsEpic: IsEpic(fields),
             JiraId: JiraClient.Text(issue, "id"));

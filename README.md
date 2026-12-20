@@ -14,12 +14,12 @@ What works today:
 - **Prompting from Discord.** `/agent` picks a session; `@swarm <prompt>` sends to your default worker for the channel/thread (`/setup-worker`), or to the agent whose message you reply to, with the replied-to message as context. `/workers` lists the defaults set here. Results are posted in the same thread with an attribution footer.
 - **Agent-to-agent requests.** Swarm-mode agents list, prompt and collect results from each other's sessions, within the permissions of everyone they act for. Each hand-off posts a quiet `A → B` embed in the thread it came from, or in the project's `#agents` channel.
 - **Ask and wait.** An agent posts a question in its Discord thread (or `#agents`) with quick-answer buttons and ends its turn; the first answer from someone allowed to prompt it (button, form or reply) resumes it as a new prompt. Answers to an offline agent are delivered when it reconnects.
-- **Jira.** Initiatives are Jira Epics and work items are Jira issues, created and updated through MCP and synced back by a signed webhook. Every issue can have one `#jira` forum post whose embed and tags follow Jira; `/track` links a thread. `@swarm` inside an issue's thread gives the agent the issue and shows on the embed which agents are working on it.
+- **Jira.** Initiatives are Jira Epics and work items are Jira issues, created and updated through MCP and synced back by a signed webhook. New issues and Epics automatically get a post in the mapped project’s `#jira` forum. The post includes the Jira description and follows changes to the issue. Use `/track` to find or recover a post. `@swarm` inside an issue's thread gives the agent the issue and shows on the embed which agents are working on it.
 - **Team awareness.** Swarm-mode agents get an overlap warning in `#agents` when teammates' agents change the same files of the same repository, before anyone pushes. Each project gets a quiet daily digest of what every agent did, and `/digest` shows it on demand.
 - **Documents.** Versioned project documents live in SQLite and their revisions are published to Discord threads.
 - **Dashboard.** A live Overview page for connection diagnostics, a read-only Jira Work page, and an Admin design preview with fixture data.
 
-Not done yet: a live test against Discord and Jira on the Raspberry Pi deployment, dashboard login (the dashboard API has no authentication), live dashboard sessions and events, and inject/model options for harnesses other than native Codex.
+Not done yet: built-in dashboard login (the dashboard API has no authentication), live dashboard sessions and events, and inject/model options for harnesses other than native Codex.
 
 ## Local connector and connection skill
 

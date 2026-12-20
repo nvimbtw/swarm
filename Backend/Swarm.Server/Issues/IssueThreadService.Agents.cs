@@ -87,7 +87,7 @@ public sealed partial class IssueThreadService
                 if (fresh is not null) shown = (fresh, false);
                 else if (rendered.TryGetValue(threadRowId, out var known)) shown = known;
                 else if (!jira.IsConfigured) return;
-                else shown = (JiraTracker.ToItem(jira, await jira.GetIssueAsync(link.Key, ct), full: false), false);
+                else shown = (JiraTracker.ToItem(jira, await jira.GetIssueAsync(link.Key, ct), full: true), false);
                 // Only the embed changes: a request update never renames or retags the post.
                 await RefreshAsync(connection, link, shown.Item, shown.Deleted, ct, syncPost: false);
             }

@@ -116,7 +116,7 @@ static class JiraMentionChecks
         static string Request(JsonElement payload) => payload.GetProperty("requestId").GetGuid().ToString();
 
         // An issue with a #jira forum post, an Epic with one, and a plain channel.
-        var task = (await Call("work_item", "create", new(alice.SessionId, Summary: "Search features", Type: "Bug"))).GetProperty("item");
+        var task = (await Call("work_item", "create", new(alice.SessionId, Summary: "Search features", Type: "Bug", DescriptionMarkdown: "Reproduce the bug"))).GetProperty("item");
         string taskKey = task.GetProperty("key").GetString()!;
         ulong post = ulong.Parse((await Call("work_item", "thread", new(alice.SessionId, Key: taskKey)))
             .GetProperty("thread").GetProperty("threadId").GetString()!);
@@ -148,6 +148,7 @@ static class JiraMentionChecks
             "The receipt shows the person's text and a short context note, not the context itself");
         Check(await Count($"SELECT COUNT(*) FROM WorkRequest WHERE ID='{Request(first)}' AND ThreadID={postRow};") == 1,
             "The request is linked to the issue's thread in WorkRequest.ThreadID");
+        Check(EmbedOf(post).Description == "Reproduce the bug", "Agent activity preserves the issue description");
         var field = AgentField(post);
         Check(field is { Name: IssueThreadService.AgentWorkingField } && field.Value.Contains("**Alice-codex**") &&
             field.Value.Contains($"<@{Owner}>") && field.Value.Contains("since <t:") && !field.Inline,
@@ -216,8 +217,7 @@ static class JiraMentionChecks
         Check(Prompt(crowded) == longOwn, "A prompt that leaves no room is sent whole without context");
 
         // 9. A /track-linked thread works the same way.
-        string bugKey = (await Call("work_item", "create", new(alice.SessionId, Summary: "Fix filters"))).GetProperty("item")
-            .GetProperty("key").GetString()!;
+        string bugKey = jira.SeedIssue("Fix filters");
         await threads.TrackAsync(FakeIssueDiscord.Guild, FakeIssueDiscord.ExistingThread, Owner, bugKey, default);
         var tracked = await Mention(FakeIssueDiscord.ExistingThread, "look");
         Check(Prompt(tracked).StartsWith($"Jira issue {bugKey}: Fix filters (To Do, Task)") &&

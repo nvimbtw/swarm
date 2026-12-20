@@ -55,10 +55,10 @@ public sealed partial class IssueThreadService(DatabaseService database, JiraCli
     }
 
     /// <summary>
-    /// Refreshes the embed after a successful Jira write. Never throws: the write already happened, and a
-    /// failing tool call would make agents retry and create duplicates. The next update or /track repairs it.
+    /// Publishes new issues and refreshes tracked edits. A Discord failure must never turn a
+    /// successful Jira write into a failed tool call that could be retried as a second issue.
     /// </summary>
-    public async Task AfterWriteAsync(long projectId, JiraItem item, CancellationToken ct)
+    public async Task AfterWriteAsync(long projectId, JiraItem item, bool created, CancellationToken ct)
     {
         try
         {
@@ -66,6 +66,13 @@ public sealed partial class IssueThreadService(DatabaseService database, JiraCli
             try
             {
                 await using var connection = await OpenAsync(ct);
+                if (created)
+                {
+                    var project = await LoadProjectAsync(connection, projectId, ct);
+                    if (project is not null && item.Key.StartsWith(project.JiraProject + "-", StringComparison.Ordinal))
+                        await PublishNewIssueAsync(connection, project, item, ct);
+                    return;
+                }
                 var link = (await FindLinksAsync(connection, "it.ProjectID=$project AND it.JiraIssueKey=$key", ct,
                     ("$project", projectId), ("$key", item.Key))).FirstOrDefault();
                 if (link is not null) await RefreshAsync(connection, link, item, deleted: false, ct);
@@ -129,7 +136,7 @@ public sealed partial class IssueThreadService(DatabaseService database, JiraCli
         {
             var issue = await jira.GetIssueAsync(key, ct);
             if (!JiraTracker.InProject(issue, project.JiraProject)) throw new WorkspaceException("item_not_found");
-            item = JiraTracker.ToItem(jira, issue, full: false);
+            item = JiraTracker.ToItem(jira, issue, full: true);
         }
         catch (WorkspaceException error) when (error.Code == "item_not_found")
         {
@@ -186,9 +193,11 @@ public sealed partial class IssueThreadService(DatabaseService database, JiraCli
         try
         {
             await using var connection = await OpenAsync(ct);
-            var links = await FindLinksAsync(connection, "(it.JiraIssueID=$id OR it.JiraIssueKey=$key)", ct,
+            bool created = delivery.Event == "jira:issue_created";
+            List<Link> links = created ? [] : await FindLinksAsync(connection,
+                "(it.JiraIssueID=$id OR it.JiraIssueKey=$key)", ct,
                 ("$id", delivery.IssueId ?? ""), ("$key", delivery.IssueKey ?? ""));
-            if (links.Count == 0) return;
+            if (!created && links.Count == 0) return;
 
             if (delivery.Event == "jira:issue_deleted")
             {
@@ -204,12 +213,32 @@ public sealed partial class IssueThreadService(DatabaseService database, JiraCli
                 return;
             }
 
-            JiraItem item;
-            try { item = JiraTracker.ToItem(jira, await jira.GetIssueAsync(delivery.IssueId ?? delivery.IssueKey!, ct), full: false); }
+            JsonElement issue;
+            try { issue = await jira.GetIssueAsync(delivery.IssueId ?? delivery.IssueKey!, ct); }
             catch (WorkspaceException error) when (error.Code == "item_not_found")
             {
                 logger.LogInformation("Jira webhook for {Key}: the issue is gone; waiting for its delete event.",
                     delivery.IssueKey);
+                return;
+            }
+            var item = JiraTracker.ToItem(jira, issue, full: true);
+            if (created)
+            {
+                // Route by Jira's current project, never by a stale delivery snapshot.
+                if (!JiraTracker.IssueKeyRegex().IsMatch(item.Key)) return;
+                string projectKey = item.Key[..item.Key.IndexOf('-')];
+                if (!JiraTracker.InProject(issue, projectKey)) return;
+                var projects = new List<ProjectRow>();
+                using var command = connection.CreateCommand();
+                command.CommandText = """
+                    SELECT p.ID, p.Key, p.ServerID, s.DiscordGuildID, p.DiscordCategoryID, p.JiraProjectKey
+                    FROM Project p JOIN Server s ON s.ID=p.ServerID WHERE p.JiraProjectKey=$key;
+                    """;
+                command.Parameters.AddWithValue("$key", projectKey);
+                await using (var reader = await command.ExecuteReaderAsync(ct))
+                    while (await reader.ReadAsync(ct)) projects.Add(ReadProject(reader));
+                foreach (var project in projects)
+                    await PublishNewIssueAsync(connection, project, item, ct);
                 return;
             }
             foreach (var link in links)
@@ -225,6 +254,20 @@ public sealed partial class IssueThreadService(DatabaseService database, JiraCli
         finally { gate.Release(); }
     }
 
+    // Both the tool and the webhook hold gate. A duplicate create must not overwrite a newer
+    // edit, replace a manually tracked thread, or create a second post after a Jira rename.
+    private async Task PublishNewIssueAsync(SqliteConnection connection, ProjectRow project, JiraItem item, CancellationToken ct)
+    {
+        if (await ScalarAsync(connection, """
+            SELECT COUNT(*) FROM IssueThread WHERE ProjectID=$project AND (JiraIssueKey=$key OR JiraIssueID=$id);
+            """, ct, ("$project", project.Id), ("$key", item.Key), ("$id", item.JiraId ?? "")) != 0) return;
+        try { await CreateForumPostAsync(connection, project, item, ct); }
+        catch (Exception error) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(error, "Could not publish {Key} in project {Project}. Use /track to retry.", item.Key, project.Key);
+        }
+    }
+
     private async Task<IssueThreadInfo> EnsureForumPostCoreAsync(SqliteConnection connection, ProjectRow project,
         JiraItem item, CancellationToken ct)
     {
@@ -234,11 +277,18 @@ public sealed partial class IssueThreadService(DatabaseService database, JiraCli
             return new(item.Key, link.ThreadId.ToString(), link.GuildId, ThreadUrl(link.GuildId, link.ThreadId),
                 Created: false, ForumPost: link.InForum);
 
+        return await CreateForumPostAsync(connection, project, item, ct);
+    }
+
+    private async Task<IssueThreadInfo> CreateForumPostAsync(SqliteConnection connection, ProjectRow project,
+        JiraItem item, CancellationToken ct)
+    {
         var (forumRow, forumId) = await EnsureForumAsync(connection, project, ct);
         var tags = await TagsForAsync(forumId, item, ct);
         var (threadId, messageId) = await discord.CreateForumPostAsync(forumId, PostName(item),
             IssueEmbed.From(item), tags, ct);
-        await InsertLinkAsync(connection, project.Id, forumRow, threadId, messageId, item, ct);
+        // Once Discord has accepted the post, finish persisting the link even if the caller disconnects.
+        await InsertLinkAsync(connection, project.Id, forumRow, threadId, messageId, item, CancellationToken.None);
         return new(item.Key, threadId.ToString(), project.GuildId, ThreadUrl(project.GuildId, threadId),
             Created: true, ForumPost: true);
     }

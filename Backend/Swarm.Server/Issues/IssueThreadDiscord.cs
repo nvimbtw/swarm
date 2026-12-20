@@ -14,7 +14,8 @@ public sealed record IssueEmbedField(string Name, string Value, bool Inline = tr
 
 /// <summary>Neutral embed model: the Discord client renders it, tests inspect it.</summary>
 public sealed record IssueEmbed(string Title, string? Url, string? Description, int Color,
-    IReadOnlyList<IssueEmbedField> Fields, string Footer, DateTimeOffset? Timestamp = null)
+    IReadOnlyList<IssueEmbedField> Fields, string Footer, DateTimeOffset? Timestamp = null,
+    string? AttachedDescription = null)
 {
     public const int ToDoColor = 0x8590A2, InProgressColor = 0x1D7AFC, DoneColor = 0x22A06B, DeletedColor = 0xC9372C;
 
@@ -39,17 +40,39 @@ public sealed record IssueEmbed(string Title, string? Url, string? Description, 
             _ => ToDoColor
         };
         DateTimeOffset? timestamp = DateTimeOffset.TryParse(item.Updated, out var updated) ? updated : null;
+        string title = Clip($"{item.Key}: {item.Summary}", 256);
+        string footer = deleted ? "Jira · deleted" : "Jira · updates automatically";
+        string? description = deleted ? "🗑️ This issue was deleted in Jira. The thread is kept for its history."
+            : item.UnabridgedDescription ?? item.DescriptionMarkdown;
+        if (string.IsNullOrWhiteSpace(description)) description = null;
+        // Discord caps the description separately from the combined text of all embed fields.
+        int budget = Math.Min(4096, 6000 - title.Length - footer.Length -
+            fields.Sum(field => field.Name.Length + field.Value.Length));
+        string? attachment = null;
+        if (description is not null && description.Length > budget)
+        {
+            const string note = "\n\n*Full description attached as issue.md.*";
+            attachment = description;
+            description = Clip(description, budget - note.Length) + note;
+        }
         return new IssueEmbed(
-            Title: Clip($"{item.Key}: {item.Summary}", 256),
+            Title: title,
             Url: deleted ? null : item.Url,
-            Description: deleted ? "🗑️ This issue was deleted in Jira. The thread is kept for its history." : null,
+            Description: description,
             Color: color,
             Fields: fields,
-            Footer: deleted ? "Jira · deleted" : "Jira · updates automatically",
-            Timestamp: timestamp);
+            Footer: footer,
+            Timestamp: timestamp,
+            AttachedDescription: attachment);
     }
 
-    public static string Clip(string text, int max) => text.Length <= max ? text : text[..(max - 1)] + "…";
+    public static string Clip(string text, int max)
+    {
+        if (text.Length <= max) return text;
+        int end = max - 1;
+        if (end > 0 && char.IsHighSurrogate(text[end - 1])) end--;
+        return text[..end] + "…";
+    }
 }
 
 public enum EmbedEditResult { Edited, MessageMissing, ChannelMissing }

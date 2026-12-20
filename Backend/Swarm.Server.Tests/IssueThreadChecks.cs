@@ -225,28 +225,30 @@ static class IssueThreadChecks
         IssueEmbed EmbedOf(ulong thread) => discord.Embeds.Where(e => e.Key.Channel == thread).Single().Value;
         string Field(IssueEmbed embed, string name) => embed.Fields.Single(f => f.Name == name).Value;
 
-        // Writes on an issue without a thread touch Discord not at all.
+        // Both creation tools publish immediately, even without Jira webhook delivery.
         var epic = (await Call("initiative", "create", new(session, Summary: "Agent collaboration"))).GetProperty("item");
         string epicKey = epic.GetProperty("key").GetString()!;
         var task = (await Call("work_item", "create", new(session, Summary: "Search features", InitiativeKey: epicKey,
-            Labels: ["size:s"]))).GetProperty("item");
+            DescriptionMarkdown: "## Scope\n\n- Filter results", Labels: ["size:s"]))).GetProperty("item");
         string taskKey = task.GetProperty("key").GetString()!;
-        Check(discord.Calls.Count == 0, "Issues get no thread until one is asked for");
+        Check(discord.Count("create-post") == 2 && await Count("SELECT COUNT(*) FROM IssueThread;") == 2,
+            "Creating an Epic and a task automatically posts both");
         Check(!task.TryGetProperty("jiraId", out _), "The Jira issue id stays internal");
 
-        // 1. The agent tool creates the issue's #jira forum post; the forum is created on first use.
+        // 1. The thread tool finds the automatic post in the forum created on first use.
         await Reject("invalid_workspace_request", () => Call("work_item", "thread", new(session, Key: taskKey, Summary: "x")));
         await Reject("is_an_initiative", () => Call("work_item", "thread", new(session, Key: epicKey)));
         var created = (await Call("work_item", "thread", new(session, Key: taskKey))).GetProperty("thread");
         ulong post = ulong.Parse(created.GetProperty("threadId").GetString()!);
         ulong forum = discord.Channels[post].ParentId!.Value;
-        Check(created.GetProperty("created").GetBoolean() && created.GetProperty("forumPost").GetBoolean() &&
-            created.GetProperty("url").GetString() == $"https://discord.com/channels/1/{post}", "The tool creates a forum post and returns its link");
+        Check(!created.GetProperty("created").GetBoolean() && created.GetProperty("forumPost").GetBoolean() &&
+            created.GetProperty("url").GetString() == $"https://discord.com/channels/1/{post}", "The tool returns the automatic forum post");
         Check(discord.Channels[forum] is { Kind: IssueChannelKind.Forum, Name: "jira", ParentId: FakeIssueDiscord.Category },
             "A project without a #jira forum gets one in its saved category");
         Check(await Count($"SELECT COUNT(*) FROM Channel WHERE Type='jira' AND Name='jira' AND DiscordChannelID='{forum}';") == 1,
             "The forum is saved as the project's 'jira' channel");
         var embed = EmbedOf(post);
+        Check(embed.Description == "## Scope\n\n- Filter results", "The starter shows the issue body after a thread lookup");
         Check(embed.Title == $"{taskKey}: Search features" && embed.Url == $"{FakeJira.BaseUrl}/browse/{taskKey}" &&
             Field(embed, "Status") == "To Do" && Field(embed, "Type") == "Task" && Field(embed, "Assignee") == "Mia Krystof" &&
             Field(embed, "Labels") == "`size:s`" && Field(embed, "Epic") == $"{epicKey}: Agent collaboration",
@@ -259,9 +261,9 @@ static class IssueThreadChecks
         // 2. Asking again returns the same post: one thread per issue.
         var again = (await Call("work_item", "thread", new(session, Key: taskKey))).GetProperty("thread");
         Check(!again.GetProperty("created").GetBoolean() && again.GetProperty("threadId").GetString() == post.ToString() &&
-            discord.Count("create-post") == 1, "An issue's thread is returned, never duplicated");
+            discord.Count("create-post") == 2, "An issue's thread is returned, never duplicated");
         var epicPost = (await Call("initiative", "thread", new(session, Key: epicKey))).GetProperty("thread");
-        Check(epicPost.GetProperty("created").GetBoolean() && discord.TagNames(ulong.Parse(epicPost.GetProperty("threadId").GetString()!))
+        Check(!epicPost.GetProperty("created").GetBoolean() && discord.TagNames(ulong.Parse(epicPost.GetProperty("threadId").GetString()!))
             .SequenceEqual(["To Do", "Epic"]) && discord.Count("create-forum") == 1, "Epics get posts in the same forum");
 
         // 3. /track in a normal channel links to the existing post.
@@ -277,7 +279,7 @@ static class IssueThreadChecks
             embed.Color == IssueEmbed.InProgressColor && discord.Embeds.Count(e => e.Key.Channel == post) == 1 &&
             discord.Count("send") == sendsBefore, "Tool writes edit the embed in place, never repost it");
         Check(discord.TagNames(post).SequenceEqual(["In Progress", "Task"]), "The status tag follows the Jira status");
-        Check(discord.Tags[forum].Select(t => t.Name).SequenceEqual(["To Do", "Task", "Epic", "In Progress"]),
+        Check(discord.Tags[forum].Select(t => t.Name).SequenceEqual(["To Do", "Epic", "Task", "In Progress"]),
             "Missing tags are created on demand");
 
         // 5. A change made directly in Jira arrives by webhook and updates the embed and the post title.
@@ -329,8 +331,7 @@ static class IssueThreadChecks
         Check(EmbedOf(post).Title.EndsWith("Search with filters") && discord.Count("create-post") == 2, "Replays are idempotent");
 
         // 6. /track inside an existing thread links it there, pinned, with no tags; still one thread per issue.
-        var bug = (await Call("work_item", "create", new(session, Summary: "Fix filters", Type: "Bug"))).GetProperty("item");
-        string bugKey = bug.GetProperty("key").GetString()!;
+        string bugKey = jira.SeedIssue("Fix filters", type: "Bug");
         reply = await Track(FakeIssueDiscord.ExistingThread, bugKey);
         var linkedEmbed = discord.Embeds.Single(e => e.Key.Channel == FakeIssueDiscord.ExistingThread);
         Check(!reply.Private && reply.Message.Contains("Now tracking") && linkedEmbed.Value.Title == $"{bugKey}: Fix filters" &&
@@ -356,6 +357,10 @@ static class IssueThreadChecks
         var bugThread = (await Call("work_item", "thread", new(session, Key: bugKey))).GetProperty("thread");
         Check(bugThread.GetProperty("threadId").GetString() == FakeIssueDiscord.ExistingThread.ToString() &&
             !bugThread.GetProperty("forumPost").GetBoolean(), "The agent tool returns the linked thread too");
+
+        // A delayed creation delivery must respect a manual link.
+        await threads.HandleWebhookAsync(new("jira:issue_created", null, bugKey, null), default);
+        Check(discord.Count("create-post") == 2, "A late creation webhook preserves /track");
 
         // 7. /track refusals are private.
         reply = await Track(FakeIssueDiscord.General, taskKey, Stranger);
@@ -400,6 +405,63 @@ static class IssueThreadChecks
         var replacement = (await Call("work_item", "thread", new(session, Key: taskKey))).GetProperty("thread");
         post = ulong.Parse(replacement.GetProperty("threadId").GetString()!);
         Check(replacement.GetProperty("created").GetBoolean() && discord.Channels.ContainsKey(post), "A new post replaces a deleted one");
+
+        // A signed direct creation, duplicate deliveries and a concurrent tool callback share a post.
+        var directKey = jira.SeedIssue("Created directly in Jira");
+        string longBody = new string('a', 9000);
+        await client.EditIssueAsync(directKey, new() { ["description"] = AdfMarkdown.ToAdf(longBody) }, null, default);
+        var directIssue = await client.GetIssueAsync(directKey, default);
+        var body = Payload("jira:issue_created", directIssue);
+        var accepted = await Deliver(body, JiraWebhookSignature.Sign("webhook-test-secret", Encoding.UTF8.GetBytes(body)));
+        Check(accepted.Status == 200 && accepted.Queued is not null, "A signed create is queued");
+        int before = discord.Count("create-post");
+        await threads.HandleWebhookAsync(accepted.Queued!, default);
+        Check(discord.Count("create-post") == before + 1, "A direct Jira create opens a post");
+        var directItem = JiraTracker.ToItem(client, directIssue, full: true);
+        var longEmbed = discord.Embeds.Values.Single(e => e.Title.StartsWith(directKey + ":"));
+        Check(longEmbed.Description is { Length: <= 4096 } && longEmbed.AttachedDescription == longBody &&
+            directItem.DescriptionMarkdown!.Length == JiraTracker.MaxDescription,
+            "Discord gets the full text as an attachment when the inline preview is clipped");
+        var large = IssueEmbed.From(directItem with { Labels = [new string('b', 1100)] },
+            agents: new IssueEmbedField("Agent", new string('c', 1024)));
+        Check(large.Title.Length + large.Footer.Length + large.Description!.Length +
+            large.Fields.Sum(f => f.Name.Length + f.Value.Length) <= 6000, "Embed metadata shares Discord's text limit");
+        await client.EditIssueAsync(directKey, new() { ["description"] = AdfMarkdown.ToAdf("Revised body") }, null, default);
+        await threads.HandleWebhookAsync(new("jira:issue_updated", null, directKey, null), default);
+        long alpha = await Count("SELECT ID FROM Project WHERE Key='alpha';");
+        await Task.WhenAll(threads.HandleWebhookAsync(accepted.Queued!, default),
+            threads.AfterWriteAsync(alpha, directItem, true, default));
+        Check(discord.Count("create-post") == before + 1 &&
+            await Count($"SELECT COUNT(*) FROM IssueThread WHERE JiraIssueKey='{directKey}' AND ProjectID={alpha};") == 1,
+            "A repeated webhook and the Swarm write share one post");
+        Check(discord.Embeds.Values.Single(e => e.Title.StartsWith(directKey + ":")) is
+            { Description: "Revised body", AttachedDescription: null }, "A delayed create never clobbers a newer edit");
+        discord.Down = true;
+        var retry = (await Call("work_item", "create", new(session, Summary: "Discord unavailable"))).GetProperty("item");
+        discord.Down = false;
+        string retryKey = retry.GetProperty("key").GetString()!;
+        await threads.HandleWebhookAsync(new("jira:issue_created", null, retryKey, null), default);
+        Check(await Count($"SELECT COUNT(*) FROM IssueThread WHERE JiraIssueKey='{retryKey}';") == 1,
+            "Jira creation succeeds during a Discord outage and the webhook repairs the missing post");
+
+        // A stale event key must not send a post into the wrong project's forum.
+        await Execute(database, """
+            INSERT INTO Project (ServerID, Key, Name, JiraProjectKey, DiscordCategoryID)
+            SELECT ID, 'other', 'Other', 'OTHER', '501' FROM Server WHERE DiscordGuildID='1';
+            """);
+        discord.Channels[501] = new(501, FakeIssueDiscord.Guild, IssueChannelKind.Category, "Other");
+        string raceKey = jira.SeedIssue("Simultaneous creation");
+        var raceItem = JiraTracker.ToItem(client, await client.GetIssueAsync(raceKey, default), full: true);
+        var staleDelivery = new JiraWebhookEvent("jira:issue_created", raceItem.JiraId, "OTHER-1", null);
+        before = discord.Count("create-post");
+        await Task.WhenAll(Task.Run(() => threads.HandleWebhookAsync(staleDelivery, default)),
+            Task.Run(() => threads.AfterWriteAsync(alpha, raceItem, true, default)));
+        Check(discord.Count("create-post") == before + 1 &&
+            await Count($"SELECT COUNT(*) FROM IssueThread WHERE JiraIssueKey='{raceKey}' AND ProjectID={alpha};") == 1 &&
+            await Count("SELECT COUNT(*) FROM Channel WHERE ProjectID=(SELECT ID FROM Project WHERE Key='other');") == 0,
+            "Concurrent first deliveries post only once in the current Jira project");
+        await threads.HandleWebhookAsync(new("jira:issue_created", "99999", "SWARM-999", null), default);
+        Check(discord.Count("create-post") == before + 1, "An issue deleted before delivery gets no post");
 
         // 9. Forum tag limits: 20 tags per forum, 20-character names, at most 5 applied.
         await discord.AddForumTagsAsync(forum, Enumerable.Range(0, IssueThreadService.MaxForumTags - discord.Tags[forum].Count)

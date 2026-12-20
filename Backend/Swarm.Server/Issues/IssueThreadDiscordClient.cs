@@ -82,6 +82,8 @@ public sealed class IssueThreadDiscordClient(RestClient rest) : IIssueThreadDisc
         var message = new ForumGuildThreadMessageProperties
         {
             Embeds = [Render(embed)],
+            Attachments = Attachments(embed),
+            Flags = MessageFlags.SuppressNotifications,
             AllowedMentions = AllowedMentionsProperties.None
         };
         var post = await rest.CreateForumGuildThreadAsync(forumId,
@@ -96,6 +98,7 @@ public sealed class IssueThreadDiscordClient(RestClient rest) : IIssueThreadDisc
         var properties = new MessageProperties
         {
             Embeds = [Render(embed)],
+            Attachments = Attachments(embed),
             AllowedMentions = AllowedMentionsProperties.None
         };
         try { return (await rest.SendMessageAsync(channelId, properties, cancellationToken: ct)).Id; }
@@ -119,6 +122,7 @@ public sealed class IssueThreadDiscordClient(RestClient rest) : IIssueThreadDisc
                 await rest.ModifyMessageAsync(channelId, messageId, options =>
                 {
                     options.Embeds = [Render(embed)];
+                    options.Attachments = Attachments(embed);
                     options.AllowedMentions = AllowedMentionsProperties.None;
                 }, cancellationToken: ct);
                 return EmbedEditResult.Edited;
@@ -144,6 +148,11 @@ public sealed class IssueThreadDiscordClient(RestClient rest) : IIssueThreadDisc
             if (tags is not null) options.WithAppliedTags(tags);
         }, cancellationToken: ct);
     }
+
+    private static AttachmentProperties[] Attachments(IssueEmbed embed) =>
+        embed.AttachedDescription is { } text
+            ? [new AttachmentProperties("issue.md", new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text)))]
+            : [];
 
     private static EmbedProperties Render(IssueEmbed embed) => new()
     {

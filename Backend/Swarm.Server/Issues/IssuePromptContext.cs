@@ -37,7 +37,7 @@ public sealed class IssuePromptContext(IssueThreadService threads, JiraClient ji
                 var issue = await jira.GetIssueAsync(link.Key, timeout.Token);
                 if (JiraTracker.InProject(issue, link.JiraProject))
                 {
-                    item = JiraTracker.ToItem(jira, issue, full: false);
+                    item = JiraTracker.ToItem(jira, issue, full: true);
                     epic = JiraTracker.IsEpic(issue.GetProperty("fields"));
                     known = true;
                 }
