@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 
 namespace Swarm.Server.Db;
 
+<<<<<<< Updated upstream
 /// <summary>
 /// Additive schema for project work. Initiatives and work items live in Jira; the old Initiative,
 /// WorkItem, WorkItemLink and WorkItemEvent tables (and the WorkItemOverview view) are dropped by
@@ -12,6 +13,9 @@ namespace Swarm.Server.Db;
 /// Question holds ask-and-wait questions: the asking session, the request it was handling (if any), where it was
 /// posted, and the first answer with who gave it and which request delivered it.
 /// </summary>
+=======
+/// <summary>Additive schema for project work and its Discord references.</summary>
+>>>>>>> Stashed changes
 public static class WorkspaceSchema
 {
     public static async Task InitializeAsync(SqliteConnection connection)
@@ -25,10 +29,13 @@ public static class WorkspaceSchema
         await AddColumn("Session", "OwnerMemberID", "INTEGER REFERENCES Member(ID)");
         await AddColumn("WorkRequest", "RequesterMemberID", "INTEGER REFERENCES Member(ID)");
         await AddColumn("WorkRequest", "CreatedAt", "TEXT NOT NULL DEFAULT ''");
+<<<<<<< Updated upstream
         // Each Swarm project maps to one Jira project on the configured site (initiatives/work items).
         await AddColumn("Project", "JiraProjectKey", "TEXT");
         // The Discord channel or thread a request was sent from, so the daily digest can link to it.
         await AddColumn("WorkRequest", "DiscordChannelID", "TEXT");
+=======
+>>>>>>> Stashed changes
         await AddColumn("DocumentRevision", "PublishClaimedAt", "TEXT");
         transaction.Commit();
 

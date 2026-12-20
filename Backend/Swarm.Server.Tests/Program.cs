@@ -160,12 +160,15 @@ Check(commandNames.Contains("ping"), "Ping command must be discoverable");
 Check(commandNames.Contains("swarm-pair"), "Pairing command must be discoverable");
 Check(commandNames.Contains("agent"), "Agent command must be discoverable");
 Check(commandNames.Contains("swarm-disconnect"), "Disconnect command must be discoverable");
+<<<<<<< Updated upstream
 Check(!commandNames.Contains("work"), "/work is replaced by @swarm mentions");
 Check(commandNames.Contains("workers"), "Workers command must be discoverable");
 Check(commandNames.Contains("setup-worker"), "Setup-worker command must be discoverable");
 Check(commandNames.Contains("track"), "Track command must be discoverable");
 Check(commandNames.Contains("spawn"), "Spawn command must be discoverable");
 Check(commandNames.Contains("digest"), "Digest command must be discoverable");
+=======
+>>>>>>> Stashed changes
 Check(ProjectCommandAuthorization.CanManageProjectChannels(1, 2, (Permissions)0,
     [(3, "Admin")], [3]), "The Admin role can manage project channels");
 Check(ProjectCommandAuthorization.CanManageProjectChannels(1, 2, (Permissions)0,
